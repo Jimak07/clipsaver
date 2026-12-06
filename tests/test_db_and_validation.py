@@ -2,28 +2,39 @@
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import aiosqlite
 import pytest
+from aiogram.enums import ParseMode
 from aiogram.types import InputMediaPhoto, InputMediaVideo
 
 import downloader
+from adsgram import AdsGramAd, fetch_adsgram_ad, parse_adsgram_response
 from bot import (
+    build_adsgram_keyboard,
     build_caption_keyboard,
     build_invite_content,
     build_limit_reached_keyboard,
+    build_post_action_keyboard,
     chunk_media_items,
+    deliver_ad_reward,
+    deliver_audio_callback,
     deliver_caption_callback,
     format_quota_line,
     is_admin,
+    maybe_send_post_download_ad,
     parse_referral_payload,
     send_download_result,
+    should_show_post_download_ad,
     split_telegram_text,
 )
-from config import load_settings
+from config import Settings, load_settings
 from database import Database, QuotaStatus, UserRecord
 from downloader import (
     DEFAULT_MAX_TOTAL_DOWNLOAD_MB,
@@ -31,13 +42,16 @@ from downloader import (
     MAX_TELEGRAM_PHOTO_BYTES,
     TELEGRAM_MEDIA_GROUP_LIMIT,
     TELEGRAM_MEDIA_GROUP_MAX_BYTES,
+    DownloadedAudio,
     DownloadResult,
     FileTooLargeError,
     MediaDownloadError,
     MediaItem,
     UnsupportedURLError,
+    build_audio_format_selector,
     build_format_selector,
     collect_media_items,
+    download_audio,
     download_media,
     extract_caption_from_gallery_metadata,
     extract_caption_from_ytdlp_info,
@@ -140,6 +154,12 @@ def test_load_settings_defaults_and_validation(
         "PRO_PRICE_STARS",
         "PRO_DURATION_DAYS",
         "REFERRAL_BONUS_DOWNLOADS",
+        "AUDIO_PRO_ONLY",
+        "ADSGRAM_BLOCK_ID",
+        "ADSGRAM_TOKEN",
+        "AD_REWARD_DOWNLOADS",
+        "AD_MAX_CLAIMS_PER_DAY",
+        "AD_EVERY_N_DOWNLOADS",
         "DATABASE_PATH",
         "LOG_LEVEL",
         "ADMIN_IDS",
@@ -155,6 +175,13 @@ def test_load_settings_defaults_and_validation(
     assert settings.max_file_size_mb == 49
     assert settings.max_total_download_mb == 150
     assert settings.max_media_items == 35
+    assert settings.audio_pro_only is False
+    assert settings.adsgram_block_id == ""
+    assert settings.adsgram_token == ""
+    assert settings.ad_reward_downloads == 3
+    assert settings.ad_max_claims_per_day == 3
+    assert settings.ad_every_n_downloads == 1
+    assert settings.adsgram_enabled is False
     assert settings.pro_price_stars == 100
     assert settings.referral_bonus_downloads == 3
     assert settings.admin_ids == frozenset()
@@ -322,11 +349,11 @@ def test_referral_payload_parsing_and_invite_helpers() -> None:
     assert share_button.url is not None
     assert share_button.url.startswith("https://t.me/share/url?")
 
-    limit_kb = build_limit_reached_keyboard(referral_bonus=3)
+    limit_kb = build_limit_reached_keyboard(referral_bonus=3, ad_reward=3)
     button_texts = [row[0].text for row in limit_kb.inline_keyboard]
     assert "Upgrade to Pro (Telegram Stars)" in button_texts
     assert "Invite Friends (+3 Downloads)" in button_texts
-    assert "Watch Ad for +3 Downloads (Coming Soon)" in button_texts
+    assert "🎁 View Ad for +3 Downloads" in button_texts
 
 
 @pytest.mark.asyncio
@@ -1002,4 +1029,653 @@ async def test_caption_button_attachment_and_callback_delivery(tmp_path: Path) -
         )
         cb_expired.message.edit_reply_markup.assert_awaited_once_with(reply_markup=None)
         cb_expired.message.reply.assert_not_awaited()
+
+
+def test_audio_pro_only_config_parsing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_env = tmp_path / ".empty.env"
+    empty_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("BOT_TOKEN", "123456:TEST_TOKEN")
+
+    monkeypatch.delenv("AUDIO_PRO_ONLY", raising=False)
+    assert load_settings(dotenv_path=empty_env).audio_pro_only is False
+
+    for truthy in ("true", "TRUE", "1", "yes", "on"):
+        monkeypatch.setenv("AUDIO_PRO_ONLY", truthy)
+        assert load_settings(dotenv_path=empty_env).audio_pro_only is True
+
+    for falsy in ("false", "FALSE", "0", "no", "off"):
+        monkeypatch.setenv("AUDIO_PRO_ONLY", falsy)
+        assert load_settings(dotenv_path=empty_env).audio_pro_only is False
+
+    monkeypatch.setenv("AUDIO_PRO_ONLY", "maybe")
+    with pytest.raises(ValueError, match="AUDIO_PRO_ONLY"):
+        load_settings(dotenv_path=empty_env)
+
+
+@pytest.mark.asyncio
+async def test_sqlite_audio_requests_storage_and_48h_pruning(tmp_path: Path) -> None:
+    clock = FakeClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc))
+    db_path = tmp_path / "audio_requests.db"
+
+    async with Database(db_path, now_fn=clock) as db:
+        req1 = await db.save_audio_request("https://youtu.be/dQw4w9WgXcQ")
+        assert len(req1) == 8
+        assert len(f"audio:{req1}".encode("utf-8")) <= 64
+        assert await db.get_audio_request(req1) == "https://youtu.be/dQw4w9WgXcQ"
+
+        # Still valid at 47 hours
+        clock.advance(hours=47)
+        assert await db.get_audio_request(req1) == "https://youtu.be/dQw4w9WgXcQ"
+
+        # After 48+ hours, saving a new request prunes the old row
+        clock.advance(hours=2)
+        req2 = await db.save_audio_request("https://www.tiktok.com/@creator/video/123")
+        assert await db.get_audio_request(req2) == "https://www.tiktok.com/@creator/video/123"
+        assert await db.get_audio_request(req1) is None
+
+        async with aiosqlite.connect(db_path) as conn:
+            async with conn.execute("SELECT id FROM audio_requests") as cursor:
+                rows = await cursor.fetchall()
+        assert [row[0] for row in rows] == [req2]
+
+
+@pytest.mark.asyncio
+async def test_download_audio_metadata_size_check_and_native_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert (
+        build_audio_format_selector(49)
+        == "bestaudio[filesize<49M]/bestaudio/best[filesize<49M]"
+    )
+
+    seen_temp_dirs: list[Path] = []
+    calls: list[str | None] = []
+
+    def fake_attempt_mp3(
+        validated: downloader.ValidatedURL,
+        target_dir: Path,
+        max_file_size_mb: int,
+        *,
+        ffmpeg_location: str | None,
+    ) -> tuple[dict[str, object], Path]:
+        seen_temp_dirs.append(target_dir.parent)
+        calls.append(ffmpeg_location)
+        target_dir.mkdir(parents=True, exist_ok=True)
+        mp3_path = target_dir / "track.mp3"
+        mp3_path.write_bytes(b"mp3-bytes" * 100)
+        return (
+            {"title": "Midnight Drive", "uploader": "SynthArtist", "duration": 185},
+            mp3_path,
+        )
+
+    monkeypatch.setattr(downloader, "resolve_ffmpeg_location", lambda: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(downloader, "_run_ytdlp_audio_attempt", fake_attempt_mp3)
+
+    async with download_audio("https://youtu.be/dQw4w9WgXcQ") as audio:
+        assert audio.file_path.suffix == ".mp3"
+        assert audio.title == "Midnight Drive"
+        assert audio.performer == "SynthArtist"
+        assert audio.duration == 185
+        assert audio.filesize_bytes == 900
+        assert audio.file_path.exists()
+
+    assert calls == ["/usr/bin/ffmpeg"]
+    assert not seen_temp_dirs[0].exists()  # Guaranteed temp dir cleanup
+
+    # Test fallback to native .m4a when ffmpeg postprocessing fails
+    fallback_calls: list[str | None] = []
+
+    def fake_attempt_with_fallback(
+        validated: downloader.ValidatedURL,
+        target_dir: Path,
+        max_file_size_mb: int,
+        *,
+        ffmpeg_location: str | None,
+    ) -> tuple[dict[str, object], Path]:
+        fallback_calls.append(ffmpeg_location)
+        if ffmpeg_location is not None:
+            raise RuntimeError("ERROR: Postprocessing: ffmpeg exited with code 1")
+        target_dir.mkdir(parents=True, exist_ok=True)
+        m4a_path = target_dir / "track.m4a"
+        m4a_path.write_bytes(b"m4a-data")
+        return ({"title": "Fallback Song", "uploader": "Creator", "duration": 42}, m4a_path)
+
+    monkeypatch.setattr(downloader, "_run_ytdlp_audio_attempt", fake_attempt_with_fallback)
+    async with download_audio("https://youtu.be/dQw4w9WgXcQ") as native_audio:
+        assert native_audio.file_path.suffix == ".m4a"
+        assert native_audio.title == "Fallback Song"
+        assert native_audio.performer == "Creator"
+    assert fallback_calls == ["/usr/bin/ffmpeg", None]
+
+    # Test > MAX_FILE_SIZE_MB rejection
+    def fake_attempt_oversized(
+        validated: downloader.ValidatedURL,
+        target_dir: Path,
+        max_file_size_mb: int,
+        *,
+        ffmpeg_location: str | None,
+    ) -> tuple[dict[str, object], Path]:
+        target_dir.mkdir(parents=True, exist_ok=True)
+        big_mp3 = target_dir / "huge.mp3"
+        big_mp3.write_bytes(b"\x00" * (2 * 1024 * 1024))
+        return ({"title": "Huge Track", "uploader": "DJ", "duration": 999}, big_mp3)
+
+    monkeypatch.setattr(downloader, "_run_ytdlp_audio_attempt", fake_attempt_oversized)
+    with pytest.raises(FileTooLargeError, match="1 MB"):
+        async with download_audio("https://youtu.be/dQw4w9WgXcQ", max_file_size_mb=1):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_audio_callback_pro_gating_quota_and_delivery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = FakeClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc))
+    db_path = tmp_path / "audio_callback.db"
+
+    # Verify combined action keyboard preserves audio button when caption button is clicked
+    combined_kb = build_post_action_keyboard(caption_id="aaaa1111", audio_id="bbbb2222")
+    assert combined_kb is not None
+    assert len(combined_kb.inline_keyboard) == 2
+
+    mp3_file = tmp_path / "sample.mp3"
+    mp3_file.write_bytes(b"mp3-content")
+
+    @asynccontextmanager
+    async def fake_download_audio(url: str, *, max_file_size_mb: int = 49):
+        yield DownloadedAudio(
+            file_path=mp3_file,
+            filesize_bytes=len(b"mp3-content"),
+            platform="youtube",
+            title="Test Song",
+            performer="Test Uploader",
+            duration=123,
+        )
+
+    monkeypatch.setattr("bot.download_audio", fake_download_audio)
+
+    async with Database(db_path, now_fn=clock) as db:
+        req_id = await db.save_audio_request("https://youtu.be/dQw4w9WgXcQ")
+
+        # 1. Expired request ID shows alert
+        cb_expired = AsyncMock()
+        cb_expired.data = "audio:deadbeef"
+        cb_expired.answer = AsyncMock()
+        cb_expired.message = AsyncMock()
+        cb_expired.message.reply_markup = None
+        cb_expired.message.edit_reply_markup = AsyncMock()
+        settings_open = Settings(bot_token="tok", free_daily_limit=2, audio_pro_only=False)
+        await deliver_audio_callback(cb_expired, db, settings_open, "testbot")
+        cb_expired.answer.assert_awaited_once_with(
+            "Audio link expired. Re-send the URL to extract audio.",
+            show_alert=True,
+        )
+
+        # 2. AUDIO_PRO_ONLY=True blocks free user with /upgrade prompt
+        settings_pro_only = Settings(
+            bot_token="tok",
+            free_daily_limit=2,
+            audio_pro_only=True,
+            admin_ids=frozenset({999}),
+        )
+        cb_free_blocked = AsyncMock()
+        cb_free_blocked.data = f"audio:{req_id}"
+        cb_free_blocked.from_user = SimpleNamespace(id=501, username="freeuser")
+        cb_free_blocked.answer = AsyncMock()
+        cb_free_blocked.message = AsyncMock()
+        cb_free_blocked.message.answer = AsyncMock()
+        cb_free_blocked.message.answer_audio = AsyncMock()
+
+        await deliver_audio_callback(cb_free_blocked, db, settings_pro_only, "testbot")
+        cb_free_blocked.message.answer.assert_awaited_once()
+        assert "/upgrade" in cb_free_blocked.message.answer.await_args.args[0]
+        cb_free_blocked.message.answer_audio.assert_not_awaited()
+
+        # 3. Free user succeeds when AUDIO_PRO_ONLY=False -> sends answer_audio & increments quota
+        status_msg = AsyncMock()
+        status_msg.delete = AsyncMock()
+        cb_ok = AsyncMock()
+        cb_ok.data = f"audio:{req_id}"
+        cb_ok.from_user = SimpleNamespace(id=501, username="freeuser")
+        cb_ok.answer = AsyncMock()
+        cb_ok.message = AsyncMock()
+        cb_ok.message.answer = AsyncMock(return_value=status_msg)
+        cb_ok.message.answer_audio = AsyncMock()
+
+        await deliver_audio_callback(cb_ok, db, settings_open, "testbot")
+        cb_ok.message.answer_audio.assert_awaited_once()
+        audio_kwargs = cb_ok.message.answer_audio.await_args.kwargs
+        assert audio_kwargs["title"] == "Test Song"
+        assert audio_kwargs["performer"] == "Test Uploader"
+        assert audio_kwargs["duration"] == 123
+        assert audio_kwargs["caption"] == "Downloaded via @testbot"
+        status_msg.delete.assert_awaited_once()
+
+        user_after = await db.get_or_create_user(user_id=501)
+        assert user_after.downloads_today == 1
+        assert user_after.total_downloads == 1
+
+        # 4. Admin succeeds even when AUDIO_PRO_ONLY=True
+        cb_admin = AsyncMock()
+        cb_admin.data = f"audio:{req_id}"
+        cb_admin.from_user = SimpleNamespace(id=999, username="adminuser")
+        cb_admin.answer = AsyncMock()
+        cb_admin.message = AsyncMock()
+        cb_admin.message.answer = AsyncMock(return_value=AsyncMock())
+        cb_admin.message.answer_audio = AsyncMock()
+
+        await deliver_audio_callback(cb_admin, db, settings_pro_only, "testbot")
+        cb_admin.message.answer_audio.assert_awaited_once()
+
+
+def test_adsgram_block_id_strips_bot_prefix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    empty_env = tmp_path / ".empty.env"
+    empty_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("BOT_TOKEN", "123456:TEST_TOKEN")
+    monkeypatch.setenv("ADSGRAM_TOKEN", "pub_secret_token")
+
+    monkeypatch.setenv("ADSGRAM_BLOCK_ID", "bot-12345")
+    settings = load_settings(dotenv_path=empty_env)
+    assert settings.adsgram_block_id == "12345"
+    assert settings.adsgram_enabled is True
+
+    monkeypatch.setenv("ADSGRAM_BLOCK_ID", "  BOT-98765  ")
+    assert load_settings(dotenv_path=empty_env).adsgram_block_id == "98765"
+
+    monkeypatch.setenv("ADSGRAM_BLOCK_ID", "54321")
+    assert load_settings(dotenv_path=empty_env).adsgram_block_id == "54321"
+
+    monkeypatch.setenv("ADSGRAM_BLOCK_ID", "bot-abc")
+    with pytest.raises(ValueError, match="ADSGRAM_BLOCK_ID"):
+        load_settings(dotenv_path=empty_env)
+
+
+@pytest.mark.asyncio
+async def test_ad_claims_daily_cap_and_utc_midnight_reset(tmp_path: Path) -> None:
+    clock = FakeClock(datetime(2026, 6, 1, 23, 50, 0, tzinfo=timezone.utc))
+    db_path = tmp_path / "ad_claims.db"
+
+    async with Database(db_path, now_fn=clock) as db:
+        ok1, rem1 = await db.record_ad_claim(
+            user_id=701, reward_downloads=3, max_claims_per_day=2, username="dana"
+        )
+        assert (ok1, rem1) == (True, 1)
+
+        ok2, rem2 = await db.record_ad_claim(
+            user_id=701, reward_downloads=3, max_claims_per_day=2, username="dana"
+        )
+        assert (ok2, rem2) == (True, 0)
+
+        # Third claim on same UTC day must be blocked
+        ok3, rem3 = await db.record_ad_claim(
+            user_id=701, reward_downloads=3, max_claims_per_day=2, username="dana"
+        )
+        assert (ok3, rem3) == (False, 0)
+
+        user_before = await db.get_or_create_user(user_id=701)
+        assert user_before.ad_claims_today == 2
+        assert user_before.bonus_downloads == 6
+
+        # Roll over past 00:00 UTC -> ad_claims_today resets to 0 while bonus_downloads persists
+        clock.advance(minutes=15)
+        user_after_reset = await db.get_or_create_user(user_id=701)
+        assert user_after_reset.ad_claims_today == 0
+        assert user_after_reset.bonus_downloads == 6
+
+        ok4, rem4 = await db.record_ad_claim(
+            user_id=701, reward_downloads=3, max_claims_per_day=2, username="dana"
+        )
+        assert (ok4, rem4) == (True, 1)
+        assert (await db.get_or_create_user(user_id=701)).bonus_downloads == 9
+
+
+@pytest.mark.asyncio
+async def test_adsgram_response_parsing_and_graceful_error_handling() -> None:
+    # Full valid payload with image and reward button
+    parsed = parse_adsgram_response(
+        {
+            "text_html": "<b>Try App X</b> — fast &amp; free!",
+            "click_url": "https://adsgram.ai/click/abc",
+            "button_name": "Open App",
+            "image_url": "https://cdn.adsgram.ai/banner.jpg",
+            "button_reward_name": "Claim Reward",
+            "reward_url": "https://adsgram.ai/reward/abc",
+        }
+    )
+    assert parsed == AdsGramAd(
+        text_html="<b>Try App X</b> — fast &amp; free!",
+        click_url="https://adsgram.ai/click/abc",
+        button_name="Open App",
+        image_url="https://cdn.adsgram.ai/banner.jpg",
+        button_reward_name="Claim Reward",
+        reward_url="https://adsgram.ai/reward/abc",
+    )
+
+    # Empty / malformed / missing required fields return None
+    assert parse_adsgram_response({}) is None
+    assert parse_adsgram_response(None) is None
+    assert parse_adsgram_response({"text_html": "Only text"}) is None
+
+    # Mocked aiohttp session: 200 OK with valid JSON
+    class FakeResponse:
+        def __init__(self, status: int, body: str) -> None:
+            self.status = status
+            self._body = body
+
+        async def __aenter__(self) -> FakeResponse:
+            return self
+
+        async def __aexit__(self, exc_type: object, exc: object, tb: object) -> None:
+            return None
+
+        async def text(self) -> str:
+            return self._body
+
+    class FakeSession:
+        def __init__(self, response: FakeResponse | None = None, exc: Exception | None = None) -> None:
+            self._response = response
+            self._exc = exc
+            self.last_params: dict[str, str] | None = None
+
+        def get(self, url: str, *, params: dict[str, str], timeout: object) -> FakeResponse:
+            self.last_params = params
+            if self._exc is not None:
+                raise self._exc
+            assert self._response is not None
+            return self._response
+
+    ok_session = FakeSession(
+        FakeResponse(
+            200,
+            '{"text_html": "<b>Deal</b>", "click_url": "https://example.com/ad", "button_name": "Go"}',
+        )
+    )
+    ad = await fetch_adsgram_ad(
+        user_id=123,
+        block_id="9999",
+        token="tok",
+        language="en-US",
+        session=ok_session,  # type: ignore[arg-type]
+    )
+    assert ad is not None
+    assert ad.text_html == "<b>Deal</b>"
+    assert ok_session.last_params == {
+        "tgid": "123",
+        "blockid": "9999",
+        "language": "en",
+        "token": "tok",
+    }
+
+    # Empty / no-fill 204 or 200 "{}" returns None gracefully
+    assert (
+        await fetch_adsgram_ad(
+            user_id=123,
+            block_id="9999",
+            token="tok",
+            session=FakeSession(FakeResponse(204, "")),  # type: ignore[arg-type]
+        )
+        is None
+    )
+    assert (
+        await fetch_adsgram_ad(
+            user_id=123,
+            block_id="9999",
+            token="tok",
+            session=FakeSession(FakeResponse(200, "{}")),  # type: ignore[arg-type]
+        )
+        is None
+    )
+
+    # HTTP 500 or timeout returns None gracefully without raising
+    assert (
+        await fetch_adsgram_ad(
+            user_id=123,
+            block_id="9999",
+            token="tok",
+            session=FakeSession(FakeResponse(500, "Internal Server Error")),  # type: ignore[arg-type]
+        )
+        is None
+    )
+    assert (
+        await fetch_adsgram_ad(
+            user_id=123,
+            block_id="9999",
+            token="tok",
+            session=FakeSession(exc=asyncio.TimeoutError()),  # type: ignore[arg-type]
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_deliver_ad_reward_compliance_and_no_fill_handling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = FakeClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc))
+    db_path = tmp_path / "ad_flow.db"
+
+    settings_disabled = Settings(bot_token="tok", adsgram_block_id="", adsgram_token="")
+    settings_enabled = Settings(
+        bot_token="tok",
+        adsgram_block_id="12345",
+        adsgram_token="secret",
+        ad_reward_downloads=3,
+        ad_max_claims_per_day=1,
+    )
+
+    async with Database(db_path, now_fn=clock) as db:
+        # 1. Unconfigured AdsGram informs user politely
+        msg_disabled = AsyncMock()
+        msg_disabled.answer = AsyncMock()
+        await deliver_ad_reward(
+            msg_disabled,
+            user_id=801,
+            username="eve",
+            language_code="en",
+            db=db,
+            settings=settings_disabled,
+        )
+        assert "temporarily unavailable" in msg_disabled.answer.await_args.args[0].lower()
+
+        # 2. No-fill does not consume a daily claim
+        monkeypatch.setattr("bot.fetch_adsgram_ad", AsyncMock(return_value=None))
+        msg_nofill = AsyncMock()
+        msg_nofill.answer = AsyncMock()
+        await deliver_ad_reward(
+            msg_nofill,
+            user_id=801,
+            username="eve",
+            language_code="en",
+            db=db,
+            settings=settings_enabled,
+        )
+        assert "no sponsored offers" in msg_nofill.answer.await_args.args[0].lower()
+        assert (await db.get_or_create_user(user_id=801)).ad_claims_today == 0
+
+        # 3. Filled photo ad uses parse_mode=HTML & protect_content=True and credits bonus downloads
+        sample_ad = AdsGramAd(
+            text_html="<b>Sponsored Offer</b>",
+            click_url="https://adsgram.ai/c/1",
+            button_name="Visit",
+            image_url="https://cdn.adsgram.ai/img.jpg",
+            button_reward_name="Bonus",
+            reward_url="https://adsgram.ai/r/1",
+        )
+        kb = build_adsgram_keyboard(sample_ad)
+        assert len(kb.inline_keyboard) == 2
+
+        monkeypatch.setattr("bot.fetch_adsgram_ad", AsyncMock(return_value=sample_ad))
+        msg_ok = AsyncMock()
+        msg_ok.answer_photo = AsyncMock()
+        msg_ok.answer = AsyncMock()
+
+        await deliver_ad_reward(
+            msg_ok,
+            user_id=801,
+            username="eve",
+            language_code="en",
+            db=db,
+            settings=settings_enabled,
+        )
+        msg_ok.answer_photo.assert_awaited_once()
+        photo_kwargs = msg_ok.answer_photo.await_args.kwargs
+        assert photo_kwargs["parse_mode"] == ParseMode.HTML
+        assert photo_kwargs["protect_content"] is True
+        assert photo_kwargs["caption"] == "<b>Sponsored Offer</b>"
+
+        updated = await db.get_or_create_user(user_id=801)
+        assert updated.ad_claims_today == 1
+        assert updated.bonus_downloads == 3
+
+        # 4. Daily cap reached on second attempt (does not call AdsGram again)
+        fetch_spy = AsyncMock(return_value=sample_ad)
+        monkeypatch.setattr("bot.fetch_adsgram_ad", fetch_spy)
+        msg_capped = AsyncMock()
+        msg_capped.answer = AsyncMock()
+        await deliver_ad_reward(
+            msg_capped,
+            user_id=801,
+            username="eve",
+            language_code="en",
+            db=db,
+            settings=settings_enabled,
+        )
+        fetch_spy.assert_not_awaited()
+        assert "reached today's limit" in msg_capped.answer.await_args.args[0].lower()
+
+
+@pytest.mark.asyncio
+async def test_ad_every_n_downloads_parsing_and_trigger_logic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    empty_env = tmp_path / ".empty.env"
+    empty_env.write_text("", encoding="utf-8")
+    monkeypatch.setenv("BOT_TOKEN", "123456:TEST_TOKEN")
+
+    # Config parsing: default 1, 0 disables, positive ints accepted, negative/invalid rejected
+    monkeypatch.delenv("AD_EVERY_N_DOWNLOADS", raising=False)
+    assert load_settings(dotenv_path=empty_env).ad_every_n_downloads == 1
+
+    monkeypatch.setenv("AD_EVERY_N_DOWNLOADS", "0")
+    assert load_settings(dotenv_path=empty_env).ad_every_n_downloads == 0
+
+    monkeypatch.setenv("AD_EVERY_N_DOWNLOADS", "2")
+    assert load_settings(dotenv_path=empty_env).ad_every_n_downloads == 2
+
+    monkeypatch.setenv("AD_EVERY_N_DOWNLOADS", "-1")
+    with pytest.raises(ValueError, match="AD_EVERY_N_DOWNLOADS"):
+        load_settings(dotenv_path=empty_env)
+
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    def make_user(*, total_downloads: int, is_pro: bool = False) -> UserRecord:
+        return UserRecord(
+            user_id=555,
+            username="tester",
+            is_pro=is_pro,
+            pro_until=(now + timedelta(days=30)) if is_pro else None,
+            downloads_today=total_downloads,
+            last_reset_date="2026-06-01",
+            created_at=now,
+            total_downloads=total_downloads,
+        )
+
+    every_2 = Settings(
+        bot_token="tok",
+        adsgram_block_id="12345",
+        adsgram_token="secret",
+        ad_every_n_downloads=2,
+    )
+    disabled_interval = Settings(
+        bot_token="tok",
+        adsgram_block_id="12345",
+        adsgram_token="secret",
+        ad_every_n_downloads=0,
+    )
+
+    # Free user triggers only on matching intervals (2, 4, ...)
+    assert should_show_post_download_ad(
+        user_record=make_user(total_downloads=1), is_admin_user=False, settings=every_2
+    ) is False
+    assert should_show_post_download_ad(
+        user_record=make_user(total_downloads=2), is_admin_user=False, settings=every_2
+    ) is True
+    assert should_show_post_download_ad(
+        user_record=make_user(total_downloads=3), is_admin_user=False, settings=every_2
+    ) is False
+    assert should_show_post_download_ad(
+        user_record=make_user(total_downloads=4), is_admin_user=False, settings=every_2
+    ) is True
+
+    # Disabled when AD_EVERY_N_DOWNLOADS=0
+    assert should_show_post_download_ad(
+        user_record=make_user(total_downloads=2), is_admin_user=False, settings=disabled_interval
+    ) is False
+
+    # Never triggers for Pro or Admin users
+    assert should_show_post_download_ad(
+        user_record=make_user(total_downloads=2, is_pro=True), is_admin_user=False, settings=every_2
+    ) is False
+    assert should_show_post_download_ad(
+        user_record=make_user(total_downloads=2, is_pro=False), is_admin_user=True, settings=every_2
+    ) is False
+
+    # End-to-end delivery sends compliant HTML + protect_content=True for Free user
+    sample_ad = AdsGramAd(
+        text_html="<b>Sponsored</b>",
+        click_url="https://adsgram.ai/click/9",
+        button_name="Open",
+    )
+    fetch_mock = AsyncMock(return_value=sample_ad)
+    monkeypatch.setattr("bot.fetch_adsgram_ad", fetch_mock)
+
+    msg = AsyncMock()
+    msg.answer = AsyncMock()
+    sent = await maybe_send_post_download_ad(
+        msg,
+        user_record=make_user(total_downloads=2),
+        is_admin_user=False,
+        language_code="en",
+        settings=every_2,
+    )
+    assert sent is True
+    msg.answer.assert_awaited_once()
+    assert msg.answer.await_args.kwargs["parse_mode"] == ParseMode.HTML
+    assert msg.answer.await_args.kwargs["protect_content"] is True
+
+    # Pro user does not even invoke AdsGram API
+    fetch_mock.reset_mock()
+    msg_pro = AsyncMock()
+    msg_pro.answer = AsyncMock()
+    sent_pro = await maybe_send_post_download_ad(
+        msg_pro,
+        user_record=make_user(total_downloads=2, is_pro=True),
+        is_admin_user=False,
+        language_code="en",
+        settings=every_2,
+    )
+    assert sent_pro is False
+    fetch_mock.assert_not_awaited()
+    msg_pro.answer.assert_not_awaited()
+
+    # Errors / failures fail silently without raising
+    monkeypatch.setattr("bot.fetch_adsgram_ad", AsyncMock(side_effect=RuntimeError("boom")))
+    msg_err = AsyncMock()
+    assert (
+        await maybe_send_post_download_ad(
+            msg_err,
+            user_record=make_user(total_downloads=2),
+            is_admin_user=False,
+            language_code="en",
+            settings=every_2,
+        )
+        is False
+    )
 

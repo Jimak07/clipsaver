@@ -115,6 +115,18 @@ class DownloadResult:
         return sum(item.filesize_bytes for item in self.items)
 
 
+@dataclass(frozen=True, slots=True)
+class DownloadedAudio:
+    """Extracted audio track ready for Telegram's answer_audio endpoint."""
+
+    file_path: Path
+    filesize_bytes: int
+    platform: str
+    title: str | None = None
+    performer: str | None = None
+    duration: int | None = None
+
+
 def _match_platform(host: str) -> str | None:
     """Return canonical platform name if host belongs to an allowlisted domain."""
     normalized = host.strip().lower().rstrip(".")
@@ -191,6 +203,32 @@ def build_format_selector(max_file_size_mb: int) -> str:
         f"bestvideo[ext=mp4][filesize<{video_stream_mb}M]+bestaudio[ext=m4a]/"
         "best"
     )
+
+
+def build_audio_format_selector(max_file_size_mb: int) -> str:
+    """Build the yt-dlp audio format selector honoring Telegram's size constraint."""
+    return (
+        f"bestaudio[filesize<{max_file_size_mb}M]/"
+        f"bestaudio/best[filesize<{max_file_size_mb}M]"
+    )
+
+
+def resolve_ffmpeg_location() -> str | None:
+    """Find ffmpeg on system PATH first, then fall back to imageio-ffmpeg."""
+    system_ffmpeg = shutil.which("ffmpeg")
+    if system_ffmpeg:
+        return system_ffmpeg
+
+    try:
+        import imageio_ffmpeg
+
+        bundled = imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+    if bundled and Path(bundled).is_file():
+        return bundled
+    return None
 
 
 def _is_gallery_first_url(validated: ValidatedURL) -> bool:
@@ -290,6 +328,50 @@ def _locate_downloaded_file(
         path
         for path in temp_dir.iterdir()
         if path.is_file() and path.suffix.lower() not in PARTIAL_SUFFIXES
+    ]
+    if not files:
+        return None
+    return max(files, key=lambda p: p.stat().st_size)
+
+
+def _locate_downloaded_audio_file(
+    target_dir: Path,
+    info: dict[str, Any] | None,
+    ydl: yt_dlp.YoutubeDL,
+) -> Path | None:
+    """Find the extracted MP3 or native audio file produced by yt-dlp."""
+    mp3_files = [
+        path
+        for path in sorted(target_dir.iterdir())
+        if path.is_file() and path.suffix.lower() == ".mp3"
+    ]
+    if mp3_files:
+        return max(mp3_files, key=lambda p: p.stat().st_size)
+
+    if isinstance(info, dict):
+        requested = info.get("requested_downloads")
+        if isinstance(requested, list):
+            for entry in requested:
+                if isinstance(entry, dict) and entry.get("filepath"):
+                    candidate = Path(str(entry["filepath"]))
+                    if candidate.is_file():
+                        return candidate
+
+        try:
+            prepared = Path(ydl.prepare_filename(info))
+            mp3_candidate = prepared.with_suffix(".mp3")
+            if mp3_candidate.is_file():
+                return mp3_candidate
+            if prepared.is_file():
+                return prepared
+        except Exception:
+            pass
+
+    excluded = PARTIAL_SUFFIXES | {".json"}
+    files = [
+        path
+        for path in target_dir.iterdir()
+        if path.is_file() and path.suffix.lower() not in excluded
     ]
     if not files:
         return None
@@ -575,6 +657,142 @@ async def _download_with_gallery_dl(
     raise MediaDownloadError(
         f"No downloadable images or videos under {max_file_size_mb} MB were found for this link."
     )
+
+
+def _run_ytdlp_audio_attempt(
+    validated: ValidatedURL,
+    target_dir: Path,
+    max_file_size_mb: int,
+    *,
+    ffmpeg_location: str | None,
+) -> tuple[dict[str, Any] | None, Path | None]:
+    """Run one yt-dlp audio extraction attempt (with or without FFmpeg MP3 conversion)."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    max_bytes = max_file_size_mb * 1024 * 1024
+    ydl_opts: dict[str, Any] = {
+        "format": build_audio_format_selector(max_file_size_mb),
+        "outtmpl": str(target_dir / "%(id).80s.%(ext)s"),
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "restrictfilenames": True,
+        "socket_timeout": 30,
+        "retries": 2,
+        "max_filesize": max_bytes,
+        "geo_bypass": True,
+    }
+    if ffmpeg_location:
+        ydl_opts["ffmpeg_location"] = ffmpeg_location
+        ydl_opts["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ]
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        info = ydl.extract_info(validated.url, download=True)
+        if isinstance(info, dict) and "entries" in info:
+            entries = [entry for entry in info["entries"] if entry]
+            info = entries[0] if entries else None
+        file_path = _locate_downloaded_audio_file(target_dir, info, ydl)
+    return info if isinstance(info, dict) else None, file_path
+
+
+def _is_ffmpeg_postprocess_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(
+        token in msg
+        for token in ("ffmpeg", "ffprobe", "postprocess", "audio conversion", "avconv")
+    )
+
+
+def _download_audio_sync(
+    validated: ValidatedURL,
+    temp_dir: Path,
+    max_file_size_mb: int,
+) -> DownloadedAudio:
+    """Synchronous yt-dlp audio extraction intended to run inside asyncio.to_thread."""
+    max_bytes = max_file_size_mb * 1024 * 1024
+    ffmpeg_exe = resolve_ffmpeg_location()
+
+    info: dict[str, Any] | None = None
+    file_path: Path | None = None
+
+    try:
+        info, file_path = _run_ytdlp_audio_attempt(
+            validated,
+            temp_dir / "mp3" if ffmpeg_exe else temp_dir / "native",
+            max_file_size_mb,
+            ffmpeg_location=ffmpeg_exe,
+        )
+    except Exception as exc:
+        if ffmpeg_exe and _is_ffmpeg_postprocess_error(exc):
+            try:
+                info, file_path = _run_ytdlp_audio_attempt(
+                    validated,
+                    temp_dir / "native",
+                    max_file_size_mb,
+                    ffmpeg_location=None,
+                )
+            except Exception as fallback_exc:
+                raise _classify_ytdlp_error(fallback_exc, max_file_size_mb) from fallback_exc
+        else:
+            raise _classify_ytdlp_error(exc, max_file_size_mb) from exc
+
+    if file_path is None or not file_path.is_file():
+        raise MediaDownloadError(
+            f"No downloadable audio under {max_file_size_mb} MB was found for this link."
+        )
+
+    size_bytes = file_path.stat().st_size
+    if size_bytes == 0:
+        raise MediaDownloadError("Extracted audio file was empty. Please try another link.")
+    if size_bytes > max_bytes:
+        raise FileTooLargeError(
+            f"This audio file is {size_bytes / (1024 * 1024):.1f} MB, which exceeds the "
+            f"{max_file_size_mb} MB Telegram limit."
+        )
+
+    title: str | None = None
+    performer: str | None = None
+    duration: int | None = None
+    if isinstance(info, dict):
+        title = _clean_caption_text(info.get("title")) or None
+        performer = (
+            _clean_caption_text(info.get("uploader"))
+            or _clean_caption_text(info.get("artist"))
+            or _clean_caption_text(info.get("creator"))
+            or _clean_caption_text(info.get("channel"))
+            or None
+        )
+        duration = _int_or_none(info.get("duration"))
+
+    return DownloadedAudio(
+        file_path=file_path,
+        filesize_bytes=size_bytes,
+        platform=validated.platform,
+        title=title,
+        performer=performer,
+        duration=duration,
+    )
+
+
+@asynccontextmanager
+async def download_audio(
+    url: str,
+    *,
+    max_file_size_mb: int = 49,
+) -> AsyncIterator[DownloadedAudio]:
+    """Extract MP3 (or fallback native audio) into a per-request temp dir with guaranteed cleanup."""
+    validated = validate_url(url)
+    temp_dir = Path(tempfile.mkdtemp(prefix="tgdl_audio_"))
+    try:
+        audio = await asyncio.to_thread(_download_audio_sync, validated, temp_dir, max_file_size_mb)
+        yield audio
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
 
 
 @asynccontextmanager

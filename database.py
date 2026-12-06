@@ -13,17 +13,21 @@ import aiosqlite
 
 CAPTION_TTL_HOURS = 48
 CAPTION_ID_BYTES = 4  # 8 hex characters
+AUDIO_REQUEST_TTL_HOURS = 48
+AUDIO_REQUEST_ID_BYTES = 4  # 8 hex characters
 
 _USERS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("bonus_downloads", "INTEGER NOT NULL DEFAULT 0"),
     ("total_downloads", "INTEGER NOT NULL DEFAULT 0"),
     ("referred_by", "INTEGER"),
     ("referrals_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("ad_claims_today", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _USER_SELECT_COLUMNS = (
     "user_id, username, is_pro, pro_until, downloads_today, last_reset_date, "
-    "created_at, bonus_downloads, total_downloads, referred_by, referrals_count"
+    "created_at, bonus_downloads, total_downloads, referred_by, referrals_count, "
+    "ad_claims_today"
 )
 
 
@@ -42,6 +46,7 @@ class UserRecord:
     total_downloads: int = 0
     referred_by: int | None = None
     referrals_count: int = 0
+    ad_claims_today: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,7 +159,8 @@ class Database:
                     bonus_downloads INTEGER NOT NULL DEFAULT 0,
                     total_downloads INTEGER NOT NULL DEFAULT 0,
                     referred_by INTEGER,
-                    referrals_count INTEGER NOT NULL DEFAULT 0
+                    referrals_count INTEGER NOT NULL DEFAULT 0,
+                    ad_claims_today INTEGER NOT NULL DEFAULT 0
                 )
                 """
             )
@@ -175,6 +181,15 @@ class Database:
                 CREATE TABLE IF NOT EXISTS captions (
                     id TEXT PRIMARY KEY,
                     text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audio_requests (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 )
                 """
@@ -217,9 +232,9 @@ class Database:
                 INSERT INTO users (
                     user_id, username, is_pro, pro_until, downloads_today,
                     last_reset_date, created_at, bonus_downloads, total_downloads,
-                    referred_by, referrals_count
+                    referred_by, referrals_count, ad_claims_today
                 )
-                VALUES (?, ?, 0, NULL, 0, ?, ?, 0, 0, NULL, 0)
+                VALUES (?, ?, 0, NULL, 0, ?, ?, 0, 0, NULL, 0, 0)
                 """,
                 (user_id, username, today, now_iso),
             )
@@ -236,6 +251,7 @@ class Database:
                 total_downloads=0,
                 referred_by=None,
                 referrals_count=0,
+                ad_claims_today=0,
             )
 
         stored_username: str | None = row["username"]
@@ -248,6 +264,7 @@ class Database:
         total_downloads = int(row["total_downloads"] or 0)
         referred_by = int(row["referred_by"]) if row["referred_by"] is not None else None
         referrals_count = int(row["referrals_count"] or 0)
+        ad_claims_today = int(row["ad_claims_today"] or 0)
 
         changed = False
 
@@ -257,6 +274,7 @@ class Database:
 
         if last_reset_date != today:
             downloads_today = 0
+            ad_claims_today = 0
             last_reset_date = today
             changed = True
 
@@ -273,6 +291,7 @@ class Database:
                     is_pro = ?,
                     pro_until = ?,
                     downloads_today = ?,
+                    ad_claims_today = ?,
                     last_reset_date = ?
                 WHERE user_id = ?
                 """,
@@ -281,6 +300,7 @@ class Database:
                     int(is_pro),
                     pro_until.isoformat() if pro_until is not None else None,
                     downloads_today,
+                    ad_claims_today,
                     last_reset_date,
                     user_id,
                 ),
@@ -299,6 +319,7 @@ class Database:
             total_downloads=total_downloads,
             referred_by=referred_by,
             referrals_count=referrals_count,
+            ad_claims_today=ad_claims_today,
         )
 
     async def get_or_create_user(
@@ -476,7 +497,42 @@ class Database:
                 total_downloads=new_total_downloads,
                 referred_by=user.referred_by,
                 referrals_count=user.referrals_count,
+                ad_claims_today=user.ad_claims_today,
             )
+
+    async def record_ad_claim(
+        self,
+        user_id: int,
+        reward_downloads: int,
+        max_claims_per_day: int,
+        username: str | None = None,
+    ) -> tuple[bool, int]:
+        """Credit bonus downloads for a sponsored ad view if daily cap isn't reached."""
+        if reward_downloads < 1:
+            raise ValueError("reward_downloads must be >= 1.")
+        if max_claims_per_day < 1:
+            raise ValueError("max_claims_per_day must be >= 1.")
+
+        async with self._lock:
+            user = await self._sync_user_locked(user_id=user_id, username=username)
+            if user.ad_claims_today >= max_claims_per_day:
+                return False, 0
+
+            new_ad_claims = user.ad_claims_today + 1
+            new_bonus = user.bonus_downloads + reward_downloads
+            conn = self._require_conn()
+            await conn.execute(
+                """
+                UPDATE users
+                SET ad_claims_today = ?,
+                    bonus_downloads = ?
+                WHERE user_id = ?
+                """,
+                (new_ad_claims, new_bonus, user_id),
+            )
+            await conn.commit()
+            remaining = max(0, max_claims_per_day - new_ad_claims)
+            return True, remaining
 
     async def activate_pro(
         self,
@@ -520,6 +576,7 @@ class Database:
                 total_downloads=user.total_downloads,
                 referred_by=user.referred_by,
                 referrals_count=user.referrals_count,
+                ad_claims_today=user.ad_claims_today,
             )
 
     async def record_payment(self, user_id: int, stars_amount: int) -> int:
@@ -658,3 +715,77 @@ class Database:
                 return None
 
             return str(row["text"])
+
+    async def save_audio_request(
+        self,
+        url: str,
+        *,
+        ttl_hours: int = AUDIO_REQUEST_TTL_HOURS,
+    ) -> str:
+        """Store a source URL under an 8-char ID and prune entries older than ttl_hours."""
+        cleaned = url.strip()
+        if not cleaned:
+            raise ValueError("Audio request URL cannot be empty.")
+
+        async with self._lock:
+            conn = self._require_conn()
+            now = self._utc_now()
+            cutoff_iso = (now - timedelta(hours=ttl_hours)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+            now_iso = now.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+            await conn.execute(
+                "DELETE FROM audio_requests WHERE created_at <= ?",
+                (cutoff_iso,),
+            )
+
+            request_id = ""
+            for _ in range(10):
+                candidate = secrets.token_hex(AUDIO_REQUEST_ID_BYTES)
+                try:
+                    await conn.execute(
+                        """
+                        INSERT INTO audio_requests (id, url, created_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (candidate, cleaned, now_iso),
+                    )
+                    request_id = candidate
+                    break
+                except aiosqlite.IntegrityError:
+                    continue
+
+            if not request_id:
+                raise RuntimeError("Failed to generate a unique audio request ID.")
+
+            await conn.commit()
+            return request_id
+
+    async def get_audio_request(
+        self,
+        request_id: str,
+        *,
+        ttl_hours: int = AUDIO_REQUEST_TTL_HOURS,
+    ) -> str | None:
+        """Retrieve an unexpired source URL by ID, or None if missing/expired."""
+        if not request_id:
+            return None
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT url, created_at FROM audio_requests WHERE id = ?",
+                (request_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+            if row is None:
+                return None
+
+            created_at = _parse_iso_datetime(row["created_at"])
+            cutoff = self._utc_now() - timedelta(hours=ttl_hours)
+            if created_at is not None and created_at <= cutoff:
+                await conn.execute("DELETE FROM audio_requests WHERE id = ?", (request_id,))
+                await conn.commit()
+                return None
+
+            return str(row["url"])

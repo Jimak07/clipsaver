@@ -25,8 +25,9 @@ from aiogram.types import (
     PreCheckoutQuery,
 )
 
+from adsgram import AdsGramAd, fetch_adsgram_ad
 from config import Settings, load_settings
-from database import AdminStats, Database, QuotaStatus
+from database import AdminStats, Database, QuotaStatus, UserRecord
 from downloader import (
     MAX_TELEGRAM_PHOTO_BYTES,
     TELEGRAM_MEDIA_GROUP_LIMIT,
@@ -34,6 +35,7 @@ from downloader import (
     DownloadError,
     DownloadResult,
     MediaItem,
+    download_audio,
     download_media,
     extract_supported_url,
     extract_urls,
@@ -43,8 +45,9 @@ logger = logging.getLogger(__name__)
 
 CALLBACK_UPGRADE_PRO = "upgrade_pro"
 CALLBACK_INVITE_FRIENDS = "invite_friends"
-CALLBACK_WATCH_AD = "watch_ad_soon"
+CALLBACK_WATCH_AD = "watch_ad"
 CALLBACK_CAPTION_PREFIX = "caption:"
+CALLBACK_AUDIO_PREFIX = "audio:"
 PRO_PAYLOAD_PREFIX = "pro_upgrade:"
 REFERRAL_PREFIX = "ref_"
 MEDIA_GROUP_CHUNK_DELAY_SECONDS = 0.5
@@ -65,7 +68,10 @@ def parse_referral_payload(args: str | None) -> int | None:
     return user_id if user_id > 0 else None
 
 
-def build_limit_reached_keyboard(referral_bonus: int = 3) -> InlineKeyboardMarkup:
+def build_limit_reached_keyboard(
+    referral_bonus: int = 3,
+    ad_reward: int = 3,
+) -> InlineKeyboardMarkup:
     """Inline keyboard shown when a free user reaches their daily & bonus limit."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
@@ -83,12 +89,150 @@ def build_limit_reached_keyboard(referral_bonus: int = 3) -> InlineKeyboardMarku
             ],
             [
                 InlineKeyboardButton(
-                    text="Watch Ad for +3 Downloads (Coming Soon)",
+                    text=f"🎁 View Ad for +{ad_reward} Downloads",
                     callback_data=CALLBACK_WATCH_AD,
                 )
             ],
         ]
     )
+
+
+def build_adsgram_keyboard(ad: AdsGramAd) -> InlineKeyboardMarkup:
+    """Build the inline keyboard for an AdsGram Direct Bot sponsored ad."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [InlineKeyboardButton(text=ad.button_name, url=ad.click_url)]
+    ]
+    if ad.button_reward_name and ad.reward_url:
+        rows.append([InlineKeyboardButton(text=ad.button_reward_name, url=ad.reward_url)])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+async def _send_adsgram_ad(message: Message, ad: AdsGramAd) -> None:
+    """Send an AdsGram ad with strict HTML + protect_content=True compliance."""
+    ad_keyboard = build_adsgram_keyboard(ad)
+    if ad.image_url:
+        try:
+            await message.answer_photo(
+                photo=ad.image_url,
+                caption=ad.text_html,
+                parse_mode=ParseMode.HTML,
+                reply_markup=ad_keyboard,
+                protect_content=True,
+            )
+            return
+        except TelegramBadRequest:
+            pass
+
+    await message.answer(
+        ad.text_html,
+        parse_mode=ParseMode.HTML,
+        reply_markup=ad_keyboard,
+        protect_content=True,
+    )
+
+
+def should_show_post_download_ad(
+    *,
+    user_record: UserRecord,
+    is_admin_user: bool,
+    settings: Settings,
+) -> bool:
+    """Return True if a Free user should receive an automatic post-download ad."""
+    if is_admin_user or user_record.is_pro:
+        return False
+    if not settings.adsgram_enabled:
+        return False
+    if settings.ad_every_n_downloads <= 0:
+        return False
+    if user_record.total_downloads <= 0:
+        return False
+    return user_record.total_downloads % settings.ad_every_n_downloads == 0
+
+
+async def maybe_send_post_download_ad(
+    message: Message,
+    *,
+    user_record: UserRecord,
+    is_admin_user: bool,
+    language_code: str | None,
+    settings: Settings,
+) -> bool:
+    """Send a non-intrusive AdsGram ad after a Free download; fail silently on no-fill/errors."""
+    if not should_show_post_download_ad(
+        user_record=user_record,
+        is_admin_user=is_admin_user,
+        settings=settings,
+    ):
+        return False
+
+    try:
+        ad = await fetch_adsgram_ad(
+            user_id=user_record.user_id,
+            block_id=settings.adsgram_block_id,
+            token=settings.adsgram_token,
+            language=language_code or "en",
+        )
+        if ad is None:
+            return False
+        await _send_adsgram_ad(message, ad)
+        return True
+    except Exception as exc:
+        logger.debug("Silent failure sending post-download ad to user %s: %s", user_record.user_id, exc)
+        return False
+
+
+async def deliver_ad_reward(
+    message: Message,
+    *,
+    user_id: int,
+    username: str | None,
+    language_code: str | None,
+    db: Database,
+    settings: Settings,
+) -> None:
+    """Fetch and display an AdsGram sponsored ad and credit bonus downloads."""
+    if not settings.adsgram_enabled:
+        await message.answer(
+            "Sponsored rewards are temporarily unavailable. "
+            "Use /invite to earn bonus downloads or /upgrade for unlimited Pro access!"
+        )
+        return
+
+    user_record = await db.get_or_create_user(user_id=user_id, username=username)
+    if user_record.ad_claims_today >= settings.ad_max_claims_per_day:
+        await message.answer(
+            f"You've reached today's limit of <b>{settings.ad_max_claims_per_day}</b> sponsored ad rewards.\n"
+            "Come back tomorrow (00:00 UTC), invite friends with /invite, or /upgrade to Pro!"
+        )
+        return
+
+    ad = await fetch_adsgram_ad(
+        user_id=user_id,
+        block_id=settings.adsgram_block_id,
+        token=settings.adsgram_token,
+        language=language_code or "en",
+    )
+    if ad is None:
+        await message.answer(
+            "No sponsored offers available right now. Try again later or invite friends with /invite!"
+        )
+        return
+
+    await _send_adsgram_ad(message, ad)
+
+    success, claims_remaining = await db.record_ad_claim(
+        user_id=user_id,
+        reward_downloads=settings.ad_reward_downloads,
+        max_claims_per_day=settings.ad_max_claims_per_day,
+        username=username,
+    )
+    if success:
+        updated = await db.get_or_create_user(user_id=user_id, username=username)
+        await message.answer(
+            f"🎉 <b>+{settings.ad_reward_downloads} bonus downloads unlocked!</b>\n"
+            f"Bonus downloads available: <b>{updated.bonus_downloads}</b>\n"
+            f"Sponsored rewards remaining today: <b>{claims_remaining}/{settings.ad_max_claims_per_day}</b>"
+        )
 
 
 def build_invite_content(
@@ -195,18 +339,77 @@ async def send_pro_invoice(
     )
 
 
-def build_caption_keyboard(caption_id: str) -> InlineKeyboardMarkup:
-    """Inline button allowing the user to fetch the extracted post caption on demand."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
+def build_post_action_keyboard(
+    *,
+    caption_id: str | None = None,
+    audio_id: str | None = None,
+) -> InlineKeyboardMarkup | None:
+    """Build inline action buttons (Get Caption and/or Extract Audio) for a downloaded post."""
+    rows: list[list[InlineKeyboardButton]] = []
+    if caption_id:
+        rows.append(
             [
                 InlineKeyboardButton(
                     text="📝 Get Caption",
                     callback_data=f"{CALLBACK_CAPTION_PREFIX}{caption_id}",
                 )
             ]
+        )
+    if audio_id:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="🎵 Extract Audio (MP3)",
+                    callback_data=f"{CALLBACK_AUDIO_PREFIX}{audio_id}",
+                )
+            ]
+        )
+    if not rows:
+        return None
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_caption_keyboard(caption_id: str) -> InlineKeyboardMarkup:
+    """Inline button allowing the user to fetch the extracted post caption on demand."""
+    keyboard = build_post_action_keyboard(caption_id=caption_id)
+    assert keyboard is not None
+    return keyboard
+
+
+def build_upgrade_only_keyboard() -> InlineKeyboardMarkup:
+    """Inline keyboard offering a direct Telegram Stars upgrade button."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Upgrade to Pro (Telegram Stars)",
+                    callback_data=CALLBACK_UPGRADE_PRO,
+                )
+            ]
         ]
     )
+
+
+async def _remove_button_with_prefix(message: Message, prefix: str) -> None:
+    """Remove buttons matching `prefix` while preserving any sibling action buttons."""
+    existing_markup = getattr(message, "reply_markup", None)
+    new_markup: InlineKeyboardMarkup | None = None
+
+    if isinstance(existing_markup, InlineKeyboardMarkup):
+        remaining_rows: list[list[InlineKeyboardButton]] = []
+        for row in existing_markup.inline_keyboard:
+            kept = [
+                btn
+                for btn in row
+                if not (btn.callback_data and btn.callback_data.startswith(prefix))
+            ]
+            if kept:
+                remaining_rows.append(kept)
+        if remaining_rows:
+            new_markup = InlineKeyboardMarkup(inline_keyboard=remaining_rows)
+
+    with suppress(TelegramBadRequest, TelegramForbiddenError):
+        await message.edit_reply_markup(reply_markup=new_markup)
 
 
 def split_telegram_text(
@@ -253,16 +456,14 @@ async def deliver_caption_callback(callback: CallbackQuery, db: Database) -> Non
             show_alert=True,
         )
         if callback.message is not None:
-            with suppress(TelegramBadRequest, TelegramForbiddenError):
-                await callback.message.edit_reply_markup(reply_markup=None)
+            await _remove_button_with_prefix(callback.message, CALLBACK_CAPTION_PREFIX)
         return
 
     await callback.answer()
     if callback.message is None:
         return
 
-    with suppress(TelegramBadRequest, TelegramForbiddenError):
-        await callback.message.edit_reply_markup(reply_markup=None)
+    await _remove_button_with_prefix(callback.message, CALLBACK_CAPTION_PREFIX)
 
     formatted = f"📝 Post Caption:\n\n{caption_text}"
     chunks = split_telegram_text(formatted, max_length=TELEGRAM_MAX_MESSAGE_LENGTH)
@@ -274,6 +475,112 @@ async def deliver_caption_callback(callback: CallbackQuery, db: Database) -> Non
                 await callback.message.answer(chunk, parse_mode=None)
         else:
             await callback.message.answer(chunk, parse_mode=None)
+
+
+async def deliver_audio_callback(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Settings,
+    bot_username: str,
+) -> None:
+    """Handle `audio:<id>` clicks: check Pro/quota, extract MP3, send via answer_audio."""
+    data = callback.data or ""
+    request_id = data[len(CALLBACK_AUDIO_PREFIX) :].strip()
+    url = await db.get_audio_request(request_id)
+
+    if url is None:
+        await callback.answer(
+            "Audio link expired. Re-send the URL to extract audio.",
+            show_alert=True,
+        )
+        if callback.message is not None:
+            await _remove_button_with_prefix(callback.message, CALLBACK_AUDIO_PREFIX)
+        return
+
+    if callback.from_user is None or callback.message is None:
+        await callback.answer()
+        return
+
+    user = callback.from_user
+    admin_user = is_admin(user.id, settings)
+    quota = await db.get_quota_status(
+        user_id=user.id,
+        free_daily_limit=settings.free_daily_limit,
+        username=user.username,
+    )
+    has_pro_access = admin_user or quota.user.is_pro
+
+    if settings.audio_pro_only and not has_pro_access:
+        await callback.answer()
+        await callback.message.answer(
+            "<b>MP3 audio extraction is a Pro feature.</b>\n\n"
+            "Upgrade with /upgrade (Telegram Stars) for unlimited downloads and audio extraction:",
+            reply_markup=build_upgrade_only_keyboard(),
+        )
+        return
+
+    if not has_pro_access and not quota.can_download:
+        await callback.answer()
+        await callback.message.answer(
+            f"You've reached your daily limit of <b>{settings.free_daily_limit}</b> free downloads.\n"
+            "Your quota resets automatically at 00:00 UTC, or get more downloads now:",
+            reply_markup=build_limit_reached_keyboard(
+                referral_bonus=settings.referral_bonus_downloads,
+                ad_reward=settings.ad_reward_downloads,
+            ),
+        )
+        return
+
+    await callback.answer()
+
+    status_message: Message | None = None
+    with suppress(TelegramBadRequest, TelegramForbiddenError):
+        status_message = await callback.message.answer("🎵 Extracting audio...")
+
+    footer = f"Downloaded via @{bot_username}" if bot_username else "Downloaded via Video Bot"
+
+    try:
+        async with download_audio(
+            url,
+            max_file_size_mb=settings.max_file_size_mb,
+        ) as audio:
+            await callback.message.answer_audio(
+                audio=FSInputFile(audio.file_path),
+                title=audio.title,
+                performer=audio.performer,
+                duration=audio.duration,
+                caption=footer,
+            )
+
+        updated_user = await db.increment_downloads(
+            user_id=user.id,
+            username=user.username,
+            free_daily_limit=settings.free_daily_limit,
+            is_admin=admin_user,
+        )
+        await maybe_send_post_download_ad(
+            callback.message,
+            user_record=updated_user,
+            is_admin_user=admin_user,
+            language_code=getattr(user, "language_code", None),
+            settings=settings,
+        )
+    except DownloadError as exc:
+        await callback.message.answer(f"❌ {exc}")
+    except TelegramBadRequest as exc:
+        logger.warning("Telegram audio upload failed for %s: %s", url, exc)
+        await callback.message.answer(
+            "❌ Telegram rejected this audio file (it may be too large or in an unsupported format)."
+        )
+    except Exception:
+        logger.exception("Unexpected error extracting audio for %s", url)
+        await callback.message.answer(
+            "❌ Something went wrong while extracting audio. Please try again later."
+        )
+    finally:
+        if status_message is not None:
+            with suppress(TelegramBadRequest, TelegramForbiddenError):
+                await status_message.delete()
 
 
 async def _send_single_item(
@@ -495,7 +802,7 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
             "• Pinterest (Videos &amp; Image Pins)\n"
             f"• YouTube (short clips under {settings.max_file_size_mb} MB &amp; image posts)\n\n"
             f"{format_quota_line(quota, is_admin_user=admin_user)}\n\n"
-            "Commands: /status · /invite · /upgrade"
+            "Commands: /status · /invite · /free · /upgrade"
         )
         await message.answer(welcome_text)
 
@@ -615,16 +922,40 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
                 "Could not create the Telegram Stars invoice right now. Try /upgrade in a private chat."
             )
 
+    @router.message(Command("free", "bonus"))
+    async def handle_free_command(message: Message) -> None:
+        if message.from_user is None:
+            return
+        await deliver_ad_reward(
+            message,
+            user_id=message.from_user.id,
+            username=message.from_user.username,
+            language_code=message.from_user.language_code,
+            db=db,
+            settings=settings,
+        )
+
     @router.callback_query(F.data == CALLBACK_WATCH_AD)
     async def handle_watch_ad_callback(callback: CallbackQuery) -> None:
-        await callback.answer(
-            "Rewarded ads for +3 bonus downloads are coming soon!",
-            show_alert=True,
+        await callback.answer()
+        if callback.from_user is None or callback.message is None:
+            return
+        await deliver_ad_reward(
+            callback.message,
+            user_id=callback.from_user.id,
+            username=callback.from_user.username,
+            language_code=callback.from_user.language_code,
+            db=db,
+            settings=settings,
         )
 
     @router.callback_query(F.data.startswith(CALLBACK_CAPTION_PREFIX))
     async def handle_caption_callback(callback: CallbackQuery) -> None:
         await deliver_caption_callback(callback, db)
+
+    @router.callback_query(F.data.startswith(CALLBACK_AUDIO_PREFIX))
+    async def handle_audio_callback(callback: CallbackQuery) -> None:
+        await deliver_audio_callback(callback, db, settings, bot_username)
 
     @router.pre_checkout_query()
     async def handle_pre_checkout(pre_checkout_query: PreCheckoutQuery) -> None:
@@ -698,7 +1029,10 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
             await message.reply(
                 f"You've reached your daily limit of <b>{settings.free_daily_limit}</b> free downloads.\n"
                 "Your quota resets automatically at 00:00 UTC, or get more downloads now:",
-                reply_markup=build_limit_reached_keyboard(settings.referral_bonus_downloads),
+                reply_markup=build_limit_reached_keyboard(
+                    referral_bonus=settings.referral_bonus_downloads,
+                    ad_reward=settings.ad_reward_downloads,
+                ),
             )
             return
 
@@ -716,19 +1050,27 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
                 max_items=settings.max_media_items,
                 max_total_download_mb=settings.max_total_download_mb,
             ) as result:
-                caption_keyboard: InlineKeyboardMarkup | None = None
+                caption_id: str | None = None
                 if result.caption:
                     caption_id = await db.save_caption(result.caption)
-                    caption_keyboard = build_caption_keyboard(caption_id)
+
+                audio_id: str | None = None
+                if any(item.is_video for item in result.items):
+                    audio_id = await db.save_audio_request(validated.url)
+
+                action_keyboard = build_post_action_keyboard(
+                    caption_id=caption_id,
+                    audio_id=audio_id,
+                )
 
                 markup_attached = await send_download_result(
                     message,
                     result,
                     caption,
-                    reply_markup=caption_keyboard,
+                    reply_markup=action_keyboard,
                 )
 
-                if caption_keyboard is not None and not markup_attached:
+                if action_keyboard is not None and not markup_attached:
                     summary_text = (
                         f"✅ Sent {len(result.items)} items via @{bot_username}"
                         if bot_username
@@ -738,19 +1080,26 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
                         try:
                             await status_message.edit_text(
                                 summary_text,
-                                reply_markup=caption_keyboard,
+                                reply_markup=action_keyboard,
                             )
                             keep_status_message = True
                         except (TelegramBadRequest, TelegramForbiddenError):
-                            await message.answer(summary_text, reply_markup=caption_keyboard)
+                            await message.answer(summary_text, reply_markup=action_keyboard)
                     else:
-                        await message.answer(summary_text, reply_markup=caption_keyboard)
+                        await message.answer(summary_text, reply_markup=action_keyboard)
 
-            await db.increment_downloads(
+            updated_user = await db.increment_downloads(
                 user_id=user.id,
                 username=user.username,
                 free_daily_limit=settings.free_daily_limit,
                 is_admin=admin_user,
+            )
+            await maybe_send_post_download_ad(
+                message,
+                user_record=updated_user,
+                is_admin_user=admin_user,
+                language_code=getattr(user, "language_code", None),
+                settings=settings,
             )
         except DownloadError as exc:
             await message.reply(f"❌ {exc}")
