@@ -57,8 +57,16 @@ def build_limit_reached_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def format_quota_line(quota: QuotaStatus) -> str:
+def is_admin(user_id: int, settings: Settings) -> bool:
+    """Return True if the user ID is configured as a bot admin."""
+    return user_id in settings.admin_ids
+
+
+def format_quota_line(quota: QuotaStatus, *, is_admin_user: bool = False) -> str:
     """Format a concise plan and remaining quota summary."""
+    if is_admin_user:
+        return "Plan: <b>Pro (Admin)</b> (permanent unlimited downloads)"
+
     if quota.user.is_pro:
         if quota.user.pro_until is not None:
             until_str = quota.user.pro_until.strftime("%Y-%m-%d %H:%M UTC")
@@ -106,6 +114,7 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
     async def handle_start(message: Message) -> None:
         if message.from_user is None:
             return
+        admin_user = is_admin(message.from_user.id, settings)
         quota = await db.get_quota_status(
             user_id=message.from_user.id,
             free_daily_limit=settings.free_daily_limit,
@@ -119,7 +128,7 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
             "• X (Twitter)\n"
             "• Pinterest\n"
             f"• YouTube (short clips under {settings.max_file_size_mb} MB)\n\n"
-            f"{format_quota_line(quota)}\n\n"
+            f"{format_quota_line(quota, is_admin_user=admin_user)}\n\n"
             "Commands: /status · /upgrade"
         )
         await message.answer(welcome_text)
@@ -128,6 +137,7 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
     async def handle_status(message: Message) -> None:
         if message.from_user is None:
             return
+        admin_user = is_admin(message.from_user.id, settings)
         quota = await db.get_quota_status(
             user_id=message.from_user.id,
             free_daily_limit=settings.free_daily_limit,
@@ -135,16 +145,21 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
         )
         status_text = (
             f"<b>Your Account Status</b>\n\n"
-            f"{format_quota_line(quota)}\n"
+            f"{format_quota_line(quota, is_admin_user=admin_user)}\n"
             f"Downloads used today: <b>{quota.user.downloads_today}</b>"
         )
-        if not quota.user.is_pro:
+        if not admin_user and not quota.user.is_pro:
             status_text += "\n\nNeed unlimited downloads? Use /upgrade."
         await message.answer(status_text)
 
     @router.message(Command("upgrade"))
     async def handle_upgrade(message: Message, bot: Bot) -> None:
         if message.from_user is None:
+            return
+        if is_admin(message.from_user.id, settings):
+            await message.answer(
+                "You already have permanent <b>Pro (Admin)</b> access with unlimited downloads."
+            )
             return
         try:
             await send_pro_invoice(
@@ -163,6 +178,11 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
     async def handle_upgrade_callback(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer()
         if callback.from_user is None or callback.message is None:
+            return
+        if is_admin(callback.from_user.id, settings):
+            await callback.message.answer(
+                "You already have permanent <b>Pro (Admin)</b> access with unlimited downloads."
+            )
             return
         try:
             await send_pro_invoice(
@@ -242,12 +262,13 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
             return
 
         user = message.from_user
+        admin_user = is_admin(user.id, settings)
         quota = await db.get_quota_status(
             user_id=user.id,
             free_daily_limit=settings.free_daily_limit,
             username=user.username,
         )
-        if not quota.can_download:
+        if not admin_user and not quota.can_download:
             await message.reply(
                 f"You've reached your daily limit of <b>{settings.free_daily_limit}</b> free downloads.\n"
                 "Your quota resets automatically at 00:00 UTC, or upgrade now for unlimited downloads:",

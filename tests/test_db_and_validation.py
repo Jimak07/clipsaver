@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
+from bot import format_quota_line, is_admin
 from config import load_settings
-from database import Database
+from database import Database, QuotaStatus, UserRecord
 from downloader import (
     UnsupportedURLError,
     build_format_selector,
@@ -110,6 +111,7 @@ def test_load_settings_defaults_and_validation(
         "PRO_DURATION_DAYS",
         "DATABASE_PATH",
         "LOG_LEVEL",
+        "ADMIN_IDS",
     ):
         monkeypatch.delenv(var, raising=False)
 
@@ -121,11 +123,63 @@ def test_load_settings_defaults_and_validation(
     assert settings.free_daily_limit == 5
     assert settings.max_file_size_mb == 49
     assert settings.pro_price_stars == 100
+    assert settings.admin_ids == frozenset()
 
     monkeypatch.delenv("BOT_TOKEN", raising=False)
     empty_env = tmp_path / ".empty.env"
     empty_env.write_text("", encoding="utf-8")
     with pytest.raises(ValueError, match="BOT_TOKEN"):
+        load_settings(dotenv_path=empty_env)
+
+
+def test_admin_ids_parsing_and_permanent_pro_helpers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("ADMIN_IDS", raising=False)
+    monkeypatch.setenv("BOT_TOKEN", "123456:TEST_TOKEN")
+
+    empty_env = tmp_path / ".empty.env"
+    empty_env.write_text("", encoding="utf-8")
+
+    # Empty / unset defaults to empty set
+    assert load_settings(dotenv_path=empty_env).admin_ids == frozenset()
+
+    # Whitespace-only defaults to empty set
+    monkeypatch.setenv("ADMIN_IDS", "   ")
+    assert load_settings(dotenv_path=empty_env).admin_ids == frozenset()
+
+    # Comma-separated IDs with spaces, duplicates, and trailing comma
+    monkeypatch.setenv("ADMIN_IDS", " 111111, 222222 , 111111, ")
+    settings = load_settings(dotenv_path=empty_env)
+    assert settings.admin_ids == frozenset({111111, 222222})
+    assert is_admin(111111, settings) is True
+    assert is_admin(999999, settings) is False
+
+    # Admin formatting shows permanent Pro (Admin) access
+    now = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+    dummy_quota = QuotaStatus(
+        user=UserRecord(
+            user_id=111111,
+            username="admin",
+            is_pro=False,
+            pro_until=None,
+            downloads_today=10,
+            last_reset_date="2026-06-01",
+            created_at=now,
+        ),
+        free_daily_limit=5,
+        remaining_today=0,
+        can_download=False,
+    )
+    assert "Pro (Admin)" in format_quota_line(dummy_quota, is_admin_user=True)
+
+    # Invalid values raise ValueError
+    monkeypatch.setenv("ADMIN_IDS", "111111,not_an_int")
+    with pytest.raises(ValueError, match="ADMIN_IDS"):
+        load_settings(dotenv_path=empty_env)
+
+    monkeypatch.setenv("ADMIN_IDS", "0")
+    with pytest.raises(ValueError, match="ADMIN_IDS"):
         load_settings(dotenv_path=empty_env)
 
 

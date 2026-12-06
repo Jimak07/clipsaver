@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -27,6 +27,7 @@ class Settings:
     pro_duration_days: int = DEFAULT_PRO_DURATION_DAYS
     database_path: str = DEFAULT_DATABASE_PATH
     log_level: str = DEFAULT_LOG_LEVEL
+    admin_ids: frozenset[int] = field(default_factory=frozenset)
 
     @property
     def max_file_size_bytes(self) -> int:
@@ -57,6 +58,27 @@ def _parse_positive_int(
     return value
 
 
+def _parse_admin_ids(name: str = "ADMIN_IDS") -> frozenset[int]:
+    """Read and validate a comma-separated list of positive integer user IDs."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return frozenset()
+
+    ids: set[int] = set()
+    for part in raw.split(","):
+        token = part.strip()
+        if not token:
+            continue
+        try:
+            user_id = int(token)
+        except ValueError as exc:
+            raise ValueError(f"{name} must contain comma-separated integers, got {token!r}.") from exc
+        if user_id < 1:
+            raise ValueError(f"{name} entries must be positive integers, got {user_id}.")
+        ids.add(user_id)
+    return frozenset(ids)
+
+
 def load_settings(
     dotenv_path: str | Path | None = None,
     *,
@@ -81,6 +103,7 @@ def load_settings(
     pro_duration_days = _parse_positive_int("PRO_DURATION_DAYS", DEFAULT_PRO_DURATION_DAYS)
     database_path = os.getenv("DATABASE_PATH", DEFAULT_DATABASE_PATH).strip() or DEFAULT_DATABASE_PATH
     log_level = os.getenv("LOG_LEVEL", DEFAULT_LOG_LEVEL).strip().upper() or DEFAULT_LOG_LEVEL
+    admin_ids = _parse_admin_ids("ADMIN_IDS")
 
     return Settings(
         bot_token=bot_token,
@@ -90,4 +113,5 @@ def load_settings(
         pro_duration_days=pro_duration_days,
         database_path=database_path,
         log_level=log_level,
+        admin_ids=admin_ids,
     )
