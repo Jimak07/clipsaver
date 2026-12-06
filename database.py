@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiosqlite
+
+CAPTION_TTL_HOURS = 48
+CAPTION_ID_BYTES = 4  # 8 hex characters
 
 _USERS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("bonus_downloads", "INTEGER NOT NULL DEFAULT 0"),
@@ -163,6 +167,15 @@ class Database:
                     stars_amount INTEGER NOT NULL,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (user_id) REFERENCES users(user_id)
+                )
+                """
+            )
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS captions (
+                    id TEXT PRIMARY KEY,
+                    text TEXT NOT NULL,
+                    created_at TEXT NOT NULL
                 )
                 """
             )
@@ -571,3 +584,77 @@ class Database:
                 active_pro_users=active_pro_users,
                 total_stars_earned=int(payment_row["total_stars"] if payment_row else 0),
             )
+
+    async def save_caption(
+        self,
+        text: str,
+        *,
+        ttl_hours: int = CAPTION_TTL_HOURS,
+    ) -> str:
+        """Store a post caption under an 8-char ID and prune entries older than ttl_hours."""
+        cleaned = text.strip()
+        if not cleaned:
+            raise ValueError("Caption text cannot be empty.")
+
+        async with self._lock:
+            conn = self._require_conn()
+            now = self._utc_now()
+            cutoff_iso = (now - timedelta(hours=ttl_hours)).strftime("%Y-%m-%dT%H:%M:%S+00:00")
+            now_iso = now.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+
+            await conn.execute(
+                "DELETE FROM captions WHERE created_at <= ?",
+                (cutoff_iso,),
+            )
+
+            caption_id = ""
+            for _ in range(10):
+                candidate = secrets.token_hex(CAPTION_ID_BYTES)
+                try:
+                    await conn.execute(
+                        """
+                        INSERT INTO captions (id, text, created_at)
+                        VALUES (?, ?, ?)
+                        """,
+                        (candidate, cleaned, now_iso),
+                    )
+                    caption_id = candidate
+                    break
+                except aiosqlite.IntegrityError:
+                    continue
+
+            if not caption_id:
+                raise RuntimeError("Failed to generate a unique caption ID.")
+
+            await conn.commit()
+            return caption_id
+
+    async def get_caption(
+        self,
+        caption_id: str,
+        *,
+        ttl_hours: int = CAPTION_TTL_HOURS,
+    ) -> str | None:
+        """Retrieve an unexpired caption by ID, or None if missing/expired."""
+        if not caption_id:
+            return None
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT text, created_at FROM captions WHERE id = ?",
+                (caption_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+            if row is None:
+                return None
+
+            created_at = _parse_iso_datetime(row["created_at"])
+            cutoff = self._utc_now() - timedelta(hours=ttl_hours)
+            if created_at is not None and created_at <= cutoff:
+                await conn.execute("DELETE FROM captions WHERE id = ?", (caption_id,))
+                await conn.commit()
+                return None
+
+            return str(row["text"])

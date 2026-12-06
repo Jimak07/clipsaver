@@ -10,6 +10,8 @@ from dotenv import load_dotenv
 
 DEFAULT_FREE_DAILY_LIMIT = 5
 DEFAULT_MAX_FILE_SIZE_MB = 49
+DEFAULT_MAX_TOTAL_DOWNLOAD_MB = 150
+DEFAULT_MAX_MEDIA_ITEMS = 35
 DEFAULT_PRO_PRICE_STARS = 100
 DEFAULT_PRO_DURATION_DAYS = 30
 DEFAULT_REFERRAL_BONUS_DOWNLOADS = 3
@@ -24,6 +26,8 @@ class Settings:
     bot_token: str
     free_daily_limit: int = DEFAULT_FREE_DAILY_LIMIT
     max_file_size_mb: int = DEFAULT_MAX_FILE_SIZE_MB
+    max_total_download_mb: int = DEFAULT_MAX_TOTAL_DOWNLOAD_MB
+    max_media_items: int = DEFAULT_MAX_MEDIA_ITEMS
     pro_price_stars: int = DEFAULT_PRO_PRICE_STARS
     pro_duration_days: int = DEFAULT_PRO_DURATION_DAYS
     referral_bonus_downloads: int = DEFAULT_REFERRAL_BONUS_DOWNLOADS
@@ -101,6 +105,11 @@ def load_settings(
         DEFAULT_MAX_FILE_SIZE_MB,
         max_value=50,
     )
+    max_total_download_mb = _parse_positive_int(
+        "MAX_TOTAL_DOWNLOAD_MB",
+        DEFAULT_MAX_TOTAL_DOWNLOAD_MB,
+    )
+    max_media_items = _parse_positive_int("MAX_MEDIA_ITEMS", DEFAULT_MAX_MEDIA_ITEMS)
     pro_price_stars = _parse_positive_int("PRO_PRICE_STARS", DEFAULT_PRO_PRICE_STARS)
     pro_duration_days = _parse_positive_int("PRO_DURATION_DAYS", DEFAULT_PRO_DURATION_DAYS)
     referral_bonus_downloads = _parse_positive_int(
@@ -115,6 +124,8 @@ def load_settings(
         bot_token=bot_token,
         free_daily_limit=free_daily_limit,
         max_file_size_mb=max_file_size_mb,
+        max_total_download_mb=max_total_download_mb,
+        max_media_items=max_media_items,
         pro_price_stars=pro_price_stars,
         pro_duration_days=pro_duration_days,
         referral_bonus_downloads=referral_bonus_downloads,

@@ -1,16 +1,18 @@
-"""Async yt-dlp wrapper with domain validation and per-request temp cleanup."""
+"""Async yt-dlp + gallery-dl media downloader with strict container guardrails."""
 
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import shutil
+import sys
 import tempfile
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import yt_dlp
@@ -28,9 +30,21 @@ PLATFORM_DOMAINS: dict[str, tuple[str, ...]] = {
     "youtube": ("youtube.com", "youtu.be"),
 }
 
+MAX_MEDIA_ITEMS = 35
+DEFAULT_MAX_TOTAL_DOWNLOAD_MB = 150
+TELEGRAM_MEDIA_GROUP_LIMIT = 10
+TELEGRAM_MEDIA_GROUP_MAX_BYTES = 45 * 1024 * 1024
+MAX_TELEGRAM_PHOTO_BYTES = 10 * 1024 * 1024
+GALLERY_DL_TIMEOUT_SECONDS = 45
+
 IMAGE_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png", ".webp"})
-VIDEO_EXTENSIONS = frozenset({".mp4", ".mov", ".m4v", ".webm", ".mkv"})
+VIDEO_EXTENSIONS = frozenset({".mp4", ".mov"})
+ALLOWED_MEDIA_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
+YTDLP_EXTRA_VIDEO_EXTENSIONS = frozenset({".m4v", ".webm", ".mkv"})
 PARTIAL_SUFFIXES = frozenset({".part", ".ytdl", ".temp", ".tmp"})
+
+MediaKind = Literal["photo", "video"]
+DownloadSource = Literal["yt-dlp", "gallery-dl"]
 
 
 class DownloadError(Exception):
@@ -54,7 +68,7 @@ class FileTooLargeError(DownloadError):
 
 
 class MediaDownloadError(DownloadError):
-    """Raised for general download or network failures."""
+    """Raised for general download, timeout, or network failures."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,24 +81,38 @@ class ValidatedURL:
 
 
 @dataclass(frozen=True, slots=True)
-class DownloadedMedia:
-    """Metadata and local file path for a downloaded media item."""
+class MediaItem:
+    """Single downloaded photo or video item ready for Telegram delivery."""
 
     file_path: Path
-    title: str
-    platform: str
+    kind: MediaKind
     filesize_bytes: int
     width: int | None = None
     height: int | None = None
     duration: int | None = None
 
     @property
-    def is_image(self) -> bool:
-        return self.file_path.suffix.lower() in IMAGE_EXTENSIONS
+    def is_photo(self) -> bool:
+        return self.kind == "photo"
 
     @property
     def is_video(self) -> bool:
-        return self.file_path.suffix.lower() in VIDEO_EXTENSIONS
+        return self.kind == "video"
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadResult:
+    """Structured multi-item download outcome from yt-dlp or gallery-dl."""
+
+    items: tuple[MediaItem, ...]
+    platform: str
+    title: str = ""
+    caption: str | None = None
+    source: DownloadSource = "yt-dlp"
+
+    @property
+    def total_size_bytes(self) -> int:
+        return sum(item.filesize_bytes for item in self.items)
 
 
 def _match_platform(host: str) -> str | None:
@@ -126,7 +154,7 @@ def validate_url(url: str) -> ValidatedURL:
 
     if parsed.path in {"", "/"} and not parsed.query:
         raise UnsupportedURLError(
-            "Please send a direct link to a video or post rather than a homepage."
+            "Please send a direct link to a video, image, or post rather than a homepage."
         )
 
     return ValidatedURL(url=cleaned, platform=platform, host=host)
@@ -165,9 +193,19 @@ def build_format_selector(max_file_size_mb: int) -> str:
     )
 
 
-def _classify_ytdlp_error(exc: Exception, max_file_size_mb: int) -> DownloadError:
-    """Map raw yt-dlp exceptions to clean user-facing errors."""
-    msg = str(exc).lower()
+def _is_gallery_first_url(validated: ValidatedURL) -> bool:
+    """Detect URLs that are unambiguously photo slideshows or image posts."""
+    path = urlparse(validated.url).path.lower()
+    if validated.platform == "tiktok" and "/photo/" in path:
+        return True
+    if validated.platform == "youtube" and "/post/" in path:
+        return True
+    return False
+
+
+def _classify_error_message(message: str, max_file_size_mb: int) -> DownloadError:
+    """Map raw yt-dlp or gallery-dl error text to a clean user-facing error."""
+    msg = message.lower()
 
     if any(token in msg for token in ("drm", "widevine", "fairplay", "protected by drm")):
         return DRMProtectedError("This media is DRM-protected and cannot be downloaded.")
@@ -202,18 +240,25 @@ def _classify_ytdlp_error(exc: Exception, max_file_size_mb: int) -> DownloadErro
             "unavailable",
             "http error 401",
             "http error 403",
+            "401 unauthorized",
+            "403 forbidden",
         )
     ):
         return PrivateContentError(
             "This content is private, age-restricted, or unavailable to public downloads."
         )
 
-    if "unsupported url" in msg:
+    if "unsupported url" in msg or "no suitable extractor" in msg:
         return UnsupportedURLError("This link is not supported for media download.")
 
     return MediaDownloadError(
         "Could not download media from this link right now. Please check the URL and try again."
     )
+
+
+def _classify_ytdlp_error(exc: Exception, max_file_size_mb: int) -> DownloadError:
+    """Map raw yt-dlp exceptions to clean user-facing errors."""
+    return _classify_error_message(str(exc), max_file_size_mb)
 
 
 def _locate_downloaded_file(
@@ -258,16 +303,139 @@ def _int_or_none(value: Any) -> int | None:
         return None
 
 
-def _download_sync(
+def _clean_caption_text(value: Any) -> str:
+    """Normalize line endings and trim whitespace for an extracted metadata string."""
+    if not isinstance(value, str):
+        return ""
+    return value.replace("\r\n", "\n").replace("\r", "\n").strip()
+
+
+def extract_caption_from_ytdlp_info(info: dict[str, Any] | None) -> str | None:
+    """Extract and deduplicate a post caption from a yt-dlp info dictionary."""
+    if not isinstance(info, dict):
+        return None
+
+    description = _clean_caption_text(info.get("description"))
+    title = _clean_caption_text(info.get("title"))
+
+    if not description and not title:
+        return None
+    if not description:
+        return title
+    if not title:
+        return description
+
+    desc_lower = description.lower()
+    title_lower = title.lower()
+    if title_lower == desc_lower or desc_lower.startswith(title_lower) or title_lower in desc_lower:
+        return description
+    if title_lower.startswith(desc_lower) or desc_lower in title_lower:
+        return title
+
+    return f"{title}\n\n{description}"
+
+
+def extract_caption_from_gallery_metadata(directory: Path) -> str | None:
+    """Parse gallery-dl JSON metadata files in priority order: description, content, caption, title."""
+    if not directory.exists():
+        return None
+
+    json_candidates: list[Path] = []
+    info_json = directory / "info.json"
+    if info_json.is_file():
+        json_candidates.append(info_json)
+    for path in sorted(directory.rglob("*.json")):
+        if path.is_file() and path != info_json:
+            json_candidates.append(path)
+
+    for json_path in json_candidates:
+        try:
+            payload = json.loads(json_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+
+        if not isinstance(payload, dict):
+            continue
+
+        for key in ("description", "content", "caption", "title"):
+            text = _clean_caption_text(payload.get(key))
+            if text:
+                return text
+
+    return None
+
+
+def collect_media_items(
+    directory: Path,
+    *,
+    max_items: int = MAX_MEDIA_ITEMS,
+    max_file_size_mb: int = 49,
+    max_total_download_mb: int = DEFAULT_MAX_TOTAL_DOWNLOAD_MB,
+) -> tuple[MediaItem, ...]:
+    """Collect, filter, cap, and validate downloaded media files in a directory."""
+    if max_items < 1:
+        raise ValueError("max_items must be >= 1.")
+
+    max_single_bytes = max_file_size_mb * 1024 * 1024
+    max_total_bytes = max_total_download_mb * 1024 * 1024
+    collected: list[MediaItem] = []
+    skipped_oversized = False
+
+    if not directory.exists():
+        return ()
+
+    for path in sorted(directory.rglob("*")):
+        if not path.is_file():
+            continue
+        suffix = path.suffix.lower()
+        if suffix not in ALLOWED_MEDIA_EXTENSIONS:
+            continue
+
+        size_bytes = path.stat().st_size
+        if size_bytes <= 0:
+            continue
+
+        if size_bytes > max_single_bytes:
+            skipped_oversized = True
+            continue
+
+        kind: MediaKind = "photo" if suffix in IMAGE_EXTENSIONS else "video"
+        collected.append(
+            MediaItem(
+                file_path=path,
+                kind=kind,
+                filesize_bytes=size_bytes,
+            )
+        )
+        if len(collected) >= max_items:
+            break
+
+    if not collected and skipped_oversized:
+        raise FileTooLargeError(
+            f"All media items exceed the {max_file_size_mb} MB per-file Telegram limit."
+        )
+
+    total_bytes = sum(item.filesize_bytes for item in collected)
+    if total_bytes > max_total_bytes:
+        raise FileTooLargeError(
+            f"Downloaded media totals {total_bytes / (1024 * 1024):.1f} MB, which exceeds the "
+            f"{max_total_download_mb} MB total download limit."
+        )
+
+    return tuple(collected)
+
+
+def _download_with_ytdlp_sync(
     validated: ValidatedURL,
-    temp_dir: Path,
+    target_dir: Path,
     max_file_size_mb: int,
-) -> DownloadedMedia:
+) -> DownloadResult:
     """Synchronous yt-dlp download intended to run inside asyncio.to_thread."""
+    target_dir.mkdir(parents=True, exist_ok=True)
     max_bytes = max_file_size_mb * 1024 * 1024
     ydl_opts: dict[str, Any] = {
         "format": build_format_selector(max_file_size_mb),
-        "outtmpl": str(temp_dir / "%(id).80s.%(ext)s"),
+        "outtmpl": str(target_dir / "%(id).80s.%(ext)s"),
         "merge_output_format": "mp4",
         "noplaylist": True,
         "quiet": True,
@@ -286,16 +454,18 @@ def _download_sync(
                 entries = [entry for entry in info["entries"] if entry]
                 info = entries[0] if entries else None
 
-            file_path = _locate_downloaded_file(temp_dir, info, ydl)
+            file_path = _locate_downloaded_file(target_dir, info, ydl)
     except yt_dlp.utils.DownloadError as exc:
         raise _classify_ytdlp_error(exc, max_file_size_mb) from exc
     except Exception as exc:
         raise _classify_ytdlp_error(exc, max_file_size_mb) from exc
 
     if file_path is None or not file_path.is_file():
-        raise FileTooLargeError(
-            f"No downloadable media under {max_file_size_mb} MB was found for this link."
-        )
+        raise MediaDownloadError("No downloadable video was found for this link.")
+
+    suffix = file_path.suffix.lower()
+    if suffix not in (ALLOWED_MEDIA_EXTENSIONS | YTDLP_EXTRA_VIDEO_EXTENSIONS):
+        raise MediaDownloadError("Downloaded media is in an unsupported format.")
 
     size_bytes = file_path.stat().st_size
     if size_bytes == 0:
@@ -316,14 +486,94 @@ def _download_sync(
         height = _int_or_none(info.get("height"))
         duration = _int_or_none(info.get("duration"))
 
-    return DownloadedMedia(
+    caption = extract_caption_from_ytdlp_info(info if isinstance(info, dict) else None)
+    kind: MediaKind = "photo" if suffix in IMAGE_EXTENSIONS else "video"
+    item = MediaItem(
         file_path=file_path,
-        title=title,
-        platform=validated.platform,
+        kind=kind,
         filesize_bytes=size_bytes,
         width=width,
         height=height,
         duration=duration,
+    )
+    return DownloadResult(
+        items=(item,),
+        platform=validated.platform,
+        title=title,
+        caption=caption,
+        source="yt-dlp",
+    )
+
+
+async def _download_with_gallery_dl(
+    validated: ValidatedURL,
+    target_dir: Path,
+    *,
+    max_file_size_mb: int,
+    max_items: int = MAX_MEDIA_ITEMS,
+    max_total_download_mb: int = DEFAULT_MAX_TOTAL_DOWNLOAD_MB,
+    timeout_seconds: int = GALLERY_DL_TIMEOUT_SECONDS,
+) -> DownloadResult:
+    """Run gallery-dl in an isolated subprocess with hard item, size, and time limits."""
+    target_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable,
+        "-m",
+        "gallery_dl",
+        "--quiet",
+        "--write-info-json",
+        "--range",
+        f"1-{max_items}",
+        "--filesize-max",
+        f"{max_file_size_mb}M",
+        "-D",
+        str(target_dir),
+        "--",
+        validated.url,
+    ]
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+
+    try:
+        _, stderr_bytes = await asyncio.wait_for(
+            proc.communicate(),
+            timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError as exc:
+        with suppress(ProcessLookupError):
+            proc.kill()
+        with suppress(Exception):
+            await proc.wait()
+        raise MediaDownloadError(
+            "Download timed out while fetching media. Please try a shorter post or try again."
+        ) from exc
+
+    items = collect_media_items(
+        target_dir,
+        max_items=max_items,
+        max_file_size_mb=max_file_size_mb,
+        max_total_download_mb=max_total_download_mb,
+    )
+    if items:
+        caption = extract_caption_from_gallery_metadata(target_dir)
+        return DownloadResult(
+            items=items,
+            platform=validated.platform,
+            title="",
+            caption=caption,
+            source="gallery-dl",
+        )
+
+    stderr_text = stderr_bytes.decode("utf-8", errors="replace").strip()
+    if stderr_text:
+        raise _classify_error_message(stderr_text, max_file_size_mb)
+
+    raise MediaDownloadError(
+        f"No downloadable images or videos under {max_file_size_mb} MB were found for this link."
     )
 
 
@@ -332,12 +582,49 @@ async def download_media(
     url: str,
     *,
     max_file_size_mb: int = 49,
-) -> AsyncIterator[DownloadedMedia]:
-    """Download media into an isolated temp directory and guarantee cleanup."""
+    max_items: int = MAX_MEDIA_ITEMS,
+    max_total_download_mb: int = DEFAULT_MAX_TOTAL_DOWNLOAD_MB,
+) -> AsyncIterator[DownloadResult]:
+    """Download video/image/carousel media into an isolated temp dir with guaranteed cleanup."""
     validated = validate_url(url)
     temp_dir = Path(tempfile.mkdtemp(prefix="tgdl_"))
     try:
-        media = await asyncio.to_thread(_download_sync, validated, temp_dir, max_file_size_mb)
-        yield media
+        if _is_gallery_first_url(validated):
+            result = await _download_with_gallery_dl(
+                validated,
+                temp_dir / "gallery",
+                max_file_size_mb=max_file_size_mb,
+                max_items=max_items,
+                max_total_download_mb=max_total_download_mb,
+            )
+            yield result
+            return
+
+        try:
+            result = await asyncio.to_thread(
+                _download_with_ytdlp_sync,
+                validated,
+                temp_dir / "ytdlp",
+                max_file_size_mb,
+            )
+        except (DRMProtectedError, FileTooLargeError):
+            raise
+        except DownloadError as ytdlp_error:
+            try:
+                result = await _download_with_gallery_dl(
+                    validated,
+                    temp_dir / "gallery",
+                    max_file_size_mb=max_file_size_mb,
+                    max_items=max_items,
+                    max_total_download_mb=max_total_download_mb,
+                )
+            except FileTooLargeError:
+                raise
+            except DownloadError as gallery_error:
+                if isinstance(ytdlp_error, PrivateContentError):
+                    raise ytdlp_error from gallery_error
+                raise gallery_error from ytdlp_error
+
+        yield result
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
