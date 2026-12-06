@@ -1,0 +1,93 @@
+"""Configuration loader for the Telegram Video Downloader Bot."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+DEFAULT_FREE_DAILY_LIMIT = 5
+DEFAULT_MAX_FILE_SIZE_MB = 49
+DEFAULT_PRO_PRICE_STARS = 100
+DEFAULT_PRO_DURATION_DAYS = 30
+DEFAULT_DATABASE_PATH = "bot_data.db"
+DEFAULT_LOG_LEVEL = "INFO"
+
+
+@dataclass(frozen=True, slots=True)
+class Settings:
+    """Validated runtime settings loaded from environment variables."""
+
+    bot_token: str
+    free_daily_limit: int = DEFAULT_FREE_DAILY_LIMIT
+    max_file_size_mb: int = DEFAULT_MAX_FILE_SIZE_MB
+    pro_price_stars: int = DEFAULT_PRO_PRICE_STARS
+    pro_duration_days: int = DEFAULT_PRO_DURATION_DAYS
+    database_path: str = DEFAULT_DATABASE_PATH
+    log_level: str = DEFAULT_LOG_LEVEL
+
+    @property
+    def max_file_size_bytes(self) -> int:
+        """Maximum allowed upload size in bytes."""
+        return self.max_file_size_mb * 1024 * 1024
+
+
+def _parse_positive_int(
+    name: str,
+    default: int,
+    *,
+    max_value: int | None = None,
+) -> int:
+    """Read and validate a positive integer environment variable."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+
+    try:
+        value = int(raw.strip())
+    except ValueError as exc:
+        raise ValueError(f"{name} must be an integer, got {raw!r}.") from exc
+
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1, got {value}.")
+    if max_value is not None and value > max_value:
+        raise ValueError(f"{name} must be <= {max_value}, got {value}.")
+    return value
+
+
+def load_settings(
+    dotenv_path: str | Path | None = None,
+    *,
+    require_token: bool = True,
+) -> Settings:
+    """Load and validate bot settings from `.env` and process environment."""
+    load_dotenv(dotenv_path=dotenv_path)
+
+    bot_token = os.getenv("BOT_TOKEN", "").strip()
+    if require_token and not bot_token:
+        raise ValueError(
+            "BOT_TOKEN is not set. Create a .env file from .env.example and set BOT_TOKEN."
+        )
+
+    free_daily_limit = _parse_positive_int("FREE_DAILY_LIMIT", DEFAULT_FREE_DAILY_LIMIT)
+    max_file_size_mb = _parse_positive_int(
+        "MAX_FILE_SIZE_MB",
+        DEFAULT_MAX_FILE_SIZE_MB,
+        max_value=50,
+    )
+    pro_price_stars = _parse_positive_int("PRO_PRICE_STARS", DEFAULT_PRO_PRICE_STARS)
+    pro_duration_days = _parse_positive_int("PRO_DURATION_DAYS", DEFAULT_PRO_DURATION_DAYS)
+    database_path = os.getenv("DATABASE_PATH", DEFAULT_DATABASE_PATH).strip() or DEFAULT_DATABASE_PATH
+    log_level = os.getenv("LOG_LEVEL", DEFAULT_LOG_LEVEL).strip().upper() or DEFAULT_LOG_LEVEL
+
+    return Settings(
+        bot_token=bot_token,
+        free_daily_limit=free_daily_limit,
+        max_file_size_mb=max_file_size_mb,
+        pro_price_stars=pro_price_stars,
+        pro_duration_days=pro_duration_days,
+        database_path=database_path,
+        log_level=log_level,
+    )
