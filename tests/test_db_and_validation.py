@@ -17,6 +17,9 @@ from aiogram.types import InputMediaPhoto, InputMediaVideo
 import downloader
 from adsgram import AdsGramAd, fetch_adsgram_ad, parse_adsgram_response
 from bot import (
+    CALLBACK_INVITE_FRIENDS,
+    CALLBACK_UPGRADE_PRO_PAY,
+    CALLBACK_WATCH_AD,
     build_adsgram_keyboard,
     build_caption_keyboard,
     build_invite_content,
@@ -26,6 +29,10 @@ from bot import (
     deliver_ad_reward,
     deliver_audio_callback,
     deliver_caption_callback,
+    deliver_invite_callback,
+    deliver_upgrade_callback,
+    deliver_watch_ad_callback,
+    format_limit_reached_message,
     format_quota_line,
     is_admin,
     maybe_send_post_download_ad,
@@ -178,7 +185,7 @@ def test_load_settings_defaults_and_validation(
     assert settings.audio_pro_only is False
     assert settings.adsgram_block_id == ""
     assert settings.adsgram_token == ""
-    assert settings.ad_reward_downloads == 3
+    assert settings.ad_reward_downloads == 2
     assert settings.ad_max_claims_per_day == 3
     assert settings.ad_every_n_downloads == 1
     assert settings.adsgram_enabled is False
@@ -349,11 +356,18 @@ def test_referral_payload_parsing_and_invite_helpers() -> None:
     assert share_button.url is not None
     assert share_button.url.startswith("https://t.me/share/url?")
 
-    limit_kb = build_limit_reached_keyboard(referral_bonus=3, ad_reward=3)
-    button_texts = [row[0].text for row in limit_kb.inline_keyboard]
-    assert "Upgrade to Pro (Telegram Stars)" in button_texts
-    assert "Invite Friends (+3 Downloads)" in button_texts
-    assert "🎁 View Ad for +3 Downloads" in button_texts
+    limit_kb = build_limit_reached_keyboard(referral_bonus=3, ad_reward=2)
+    buttons = [row[0] for row in limit_kb.inline_keyboard]
+    assert [b.text for b in buttons] == [
+        "👥 Invite a Friend (+3 Downloads)",
+        "📺 View Quick Ad (+2 Downloads)",
+        "💎 Go Pro / Upgrade (Unlimited)",
+    ]
+    assert [b.callback_data for b in buttons] == [
+        CALLBACK_INVITE_FRIENDS,
+        CALLBACK_WATCH_AD,
+        CALLBACK_UPGRADE_PRO_PAY,
+    ]
 
 
 @pytest.mark.asyncio
@@ -1678,4 +1692,114 @@ async def test_ad_every_n_downloads_parsing_and_trigger_logic(
         )
         is False
     )
+
+
+@pytest.mark.asyncio
+async def test_limit_reached_choice_screen_and_all_three_button_callbacks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = FakeClock(datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc))
+    db_path = tmp_path / "limit_choice.db"
+
+    settings = Settings(
+        bot_token="123456:TEST_TOKEN",
+        free_daily_limit=3,
+        referral_bonus_downloads=3,
+        ad_reward_downloads=2,
+        ad_max_claims_per_day=3,
+        pro_price_stars=100,
+        adsgram_block_id="12345",
+        adsgram_token="secret_tok",
+    )
+
+    # 1. Verify redesigned choice message & 3-option keyboard
+    prompt = format_limit_reached_message(settings)
+    assert "⚠️ <b>Daily Limit Reached!</b>" in prompt
+    assert "used your 3 free daily downloads" in prompt
+    assert "1️⃣" in prompt and "+3 downloads" in prompt
+    assert "2️⃣" in prompt and "+2 downloads (max 3/day)" in prompt
+    assert "3️⃣" in prompt and "Go Pro" in prompt
+
+    kb = build_limit_reached_keyboard(
+        referral_bonus=settings.referral_bonus_downloads,
+        ad_reward=settings.ad_reward_downloads,
+    )
+    assert [row[0].text for row in kb.inline_keyboard] == [
+        "👥 Invite a Friend (+3 Downloads)",
+        "📺 View Quick Ad (+2 Downloads)",
+        "💎 Go Pro / Upgrade (Unlimited)",
+    ]
+    assert [row[0].callback_data for row in kb.inline_keyboard] == [
+        "invite_friends",
+        "watch_ad",
+        "upgrade_pro_pay",
+    ]
+
+    async with Database(db_path, now_fn=clock) as db:
+        # 2. Clicking "Invite a Friend" sends referral link + quick-share button + stats
+        cb_invite = AsyncMock()
+        cb_invite.data = CALLBACK_INVITE_FRIENDS
+        cb_invite.from_user = SimpleNamespace(id=601, username="alice")
+        cb_invite.answer = AsyncMock()
+        cb_invite.message = AsyncMock()
+        cb_invite.message.answer = AsyncMock()
+
+        await deliver_invite_callback(cb_invite, db, settings, "testbot")
+        cb_invite.answer.assert_awaited_once()
+        cb_invite.message.answer.assert_awaited_once()
+        invite_text = cb_invite.message.answer.await_args.args[0]
+        invite_markup = cb_invite.message.answer.await_args.kwargs["reply_markup"]
+        assert "https://t.me/testbot?start=ref_601" in invite_text
+        assert "Friends invited: <b>0</b>" in invite_text
+        assert invite_markup.inline_keyboard[0][0].url.startswith("https://t.me/share/url?")
+
+        # 3. Clicking "View Quick Ad" prompts user, sends compliant AdsGram ad, awards +2 downloads
+        sample_ad = AdsGramAd(
+            text_html="<b>Sponsored App</b>",
+            click_url="https://adsgram.ai/click/42",
+            button_name="Try Now",
+        )
+        monkeypatch.setattr("bot.fetch_adsgram_ad", AsyncMock(return_value=sample_ad))
+
+        cb_ad = AsyncMock()
+        cb_ad.data = CALLBACK_WATCH_AD
+        cb_ad.from_user = SimpleNamespace(id=601, username="alice", language_code="en")
+        cb_ad.answer = AsyncMock()
+        cb_ad.message = AsyncMock()
+        cb_ad.message.answer = AsyncMock()
+
+        await deliver_watch_ad_callback(cb_ad, db, settings)
+        cb_ad.answer.assert_awaited_once()
+        assert "+2 downloads" in cb_ad.answer.await_args.args[0]
+        # First answer call is the AdsGram ad (HTML + protect_content=True), second is reward confirmation
+        assert cb_ad.message.answer.await_count == 2
+        ad_call = cb_ad.message.answer.await_args_list[0]
+        assert ad_call.kwargs["parse_mode"] == ParseMode.HTML
+        assert ad_call.kwargs["protect_content"] is True
+        reward_call = cb_ad.message.answer.await_args_list[1]
+        assert "+2 bonus downloads unlocked" in reward_call.args[0]
+
+        user_after_ad = await db.get_or_create_user(user_id=601)
+        assert user_after_ad.bonus_downloads == 2
+        assert user_after_ad.ad_claims_today == 1
+
+        # 4. Clicking "Go Pro / Upgrade" triggers Telegram Stars (XTR) invoice checkout
+        bot_mock = AsyncMock()
+        bot_mock.send_invoice = AsyncMock()
+        cb_pro = AsyncMock()
+        cb_pro.data = CALLBACK_UPGRADE_PRO_PAY
+        cb_pro.from_user = SimpleNamespace(id=601, username="alice")
+        cb_pro.answer = AsyncMock()
+        cb_pro.message = AsyncMock()
+        cb_pro.message.chat = SimpleNamespace(id=601)
+        cb_pro.message.answer = AsyncMock()
+
+        await deliver_upgrade_callback(cb_pro, bot_mock, settings)
+        cb_pro.answer.assert_awaited_once()
+        bot_mock.send_invoice.assert_awaited_once()
+        invoice_kwargs = bot_mock.send_invoice.await_args.kwargs
+        assert invoice_kwargs["currency"] == "XTR"
+        assert invoice_kwargs["provider_token"] == ""
+        assert invoice_kwargs["prices"][0].amount == 100
 

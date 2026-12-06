@@ -44,6 +44,7 @@ from downloader import (
 logger = logging.getLogger(__name__)
 
 CALLBACK_UPGRADE_PRO = "upgrade_pro"
+CALLBACK_UPGRADE_PRO_PAY = "upgrade_pro_pay"
 CALLBACK_INVITE_FRIENDS = "invite_friends"
 CALLBACK_WATCH_AD = "watch_ad"
 CALLBACK_CAPTION_PREFIX = "caption:"
@@ -68,29 +69,43 @@ def parse_referral_payload(args: str | None) -> int | None:
     return user_id if user_id > 0 else None
 
 
+def format_limit_reached_message(settings: Settings) -> str:
+    """Format the interactive choice screen shown when a Free user runs out of downloads."""
+    return (
+        "⚠️ <b>Daily Limit Reached!</b>\n"
+        f"You’ve used your {settings.free_daily_limit} free daily downloads. "
+        "Choose how you want to unlock more:\n\n"
+        "💡 <b>Options:</b>\n"
+        f"1️⃣ <b>Invite a friend</b> — They get free access, you get +{settings.referral_bonus_downloads} downloads instantly!\n"
+        f"2️⃣ <b>View a sponsored ad</b> — Helps keep the bot free, you get +{settings.ad_reward_downloads} downloads "
+        f"(max {settings.ad_max_claims_per_day}/day).\n"
+        "3️⃣ <b>Go Pro</b> — No limits, no ads, extract full audio/captions anytime!"
+    )
+
+
 def build_limit_reached_keyboard(
     referral_bonus: int = 3,
-    ad_reward: int = 3,
+    ad_reward: int = 2,
 ) -> InlineKeyboardMarkup:
     """Inline keyboard shown when a free user reaches their daily & bonus limit."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Upgrade to Pro (Telegram Stars)",
-                    callback_data=CALLBACK_UPGRADE_PRO,
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=f"Invite Friends (+{referral_bonus} Downloads)",
+                    text=f"👥 Invite a Friend (+{referral_bonus} Downloads)",
                     callback_data=CALLBACK_INVITE_FRIENDS,
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text=f"🎁 View Ad for +{ad_reward} Downloads",
+                    text=f"📺 View Quick Ad (+{ad_reward} Downloads)",
                     callback_data=CALLBACK_WATCH_AD,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💎 Go Pro / Upgrade (Unlimited)",
+                    callback_data=CALLBACK_UPGRADE_PRO_PAY,
                 )
             ],
         ]
@@ -232,6 +247,82 @@ async def deliver_ad_reward(
             f"🎉 <b>+{settings.ad_reward_downloads} bonus downloads unlocked!</b>\n"
             f"Bonus downloads available: <b>{updated.bonus_downloads}</b>\n"
             f"Sponsored rewards remaining today: <b>{claims_remaining}/{settings.ad_max_claims_per_day}</b>"
+        )
+
+
+async def deliver_invite_callback(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Settings,
+    bot_username: str,
+) -> None:
+    """Handle `invite_friends` clicks by sending the user's personalized referral & share card."""
+    await callback.answer()
+    if callback.from_user is None or callback.message is None:
+        return
+    user_record = await db.get_or_create_user(
+        user_id=callback.from_user.id,
+        username=callback.from_user.username,
+    )
+    text, keyboard = build_invite_content(
+        user_id=user_record.user_id,
+        bot_username=bot_username,
+        referrals_count=user_record.referrals_count,
+        bonus_downloads=user_record.bonus_downloads,
+        referral_bonus=settings.referral_bonus_downloads,
+    )
+    await callback.message.answer(text, reply_markup=keyboard, disable_web_page_preview=True)
+
+
+async def deliver_watch_ad_callback(
+    callback: CallbackQuery,
+    db: Database,
+    settings: Settings,
+) -> None:
+    """Handle `watch_ad` clicks: prompt user for the ad & reward, then run AdsGram delivery."""
+    if settings.adsgram_enabled:
+        await callback.answer(
+            f"📺 Check out the sponsored offer below for +{settings.ad_reward_downloads} downloads!"
+        )
+    else:
+        await callback.answer()
+    if callback.from_user is None or callback.message is None:
+        return
+    await deliver_ad_reward(
+        callback.message,
+        user_id=callback.from_user.id,
+        username=callback.from_user.username,
+        language_code=callback.from_user.language_code,
+        db=db,
+        settings=settings,
+    )
+
+
+async def deliver_upgrade_callback(
+    callback: CallbackQuery,
+    bot: Bot,
+    settings: Settings,
+) -> None:
+    """Handle `upgrade_pro_pay` / `upgrade_pro` clicks by opening Telegram Stars checkout."""
+    await callback.answer()
+    if callback.from_user is None or callback.message is None:
+        return
+    if is_admin(callback.from_user.id, settings):
+        await callback.message.answer(
+            "You already have permanent <b>Pro (Admin)</b> access with unlimited downloads."
+        )
+        return
+    try:
+        await send_pro_invoice(
+            bot=bot,
+            chat_id=callback.message.chat.id,
+            user_id=callback.from_user.id,
+            settings=settings,
+        )
+    except Exception:
+        logger.exception("Failed to send invoice via callback for user %s", callback.from_user.id)
+        await callback.message.answer(
+            "Could not create the Telegram Stars invoice right now. Try /upgrade in a private chat."
         )
 
 
@@ -522,8 +613,7 @@ async def deliver_audio_callback(
     if not has_pro_access and not quota.can_download:
         await callback.answer()
         await callback.message.answer(
-            f"You've reached your daily limit of <b>{settings.free_daily_limit}</b> free downloads.\n"
-            "Your quota resets automatically at 00:00 UTC, or get more downloads now:",
+            format_limit_reached_message(settings),
             reply_markup=build_limit_reached_keyboard(
                 referral_bonus=settings.referral_bonus_downloads,
                 ad_reward=settings.ad_reward_downloads,
@@ -849,21 +939,7 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
 
     @router.callback_query(F.data == CALLBACK_INVITE_FRIENDS)
     async def handle_invite_callback(callback: CallbackQuery) -> None:
-        await callback.answer()
-        if callback.from_user is None or callback.message is None:
-            return
-        user_record = await db.get_or_create_user(
-            user_id=callback.from_user.id,
-            username=callback.from_user.username,
-        )
-        text, keyboard = build_invite_content(
-            user_id=user_record.user_id,
-            bot_username=bot_username,
-            referrals_count=user_record.referrals_count,
-            bonus_downloads=user_record.bonus_downloads,
-            referral_bonus=settings.referral_bonus_downloads,
-        )
-        await callback.message.answer(text, reply_markup=keyboard, disable_web_page_preview=True)
+        await deliver_invite_callback(callback, db, settings, bot_username)
 
     @router.message(Command("stats"))
     async def handle_stats(message: Message) -> None:
@@ -899,28 +975,9 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
                 "Could not open the Telegram Stars invoice right now. Please try /upgrade again shortly."
             )
 
-    @router.callback_query(F.data == CALLBACK_UPGRADE_PRO)
+    @router.callback_query(F.data.in_({CALLBACK_UPGRADE_PRO, CALLBACK_UPGRADE_PRO_PAY}))
     async def handle_upgrade_callback(callback: CallbackQuery, bot: Bot) -> None:
-        await callback.answer()
-        if callback.from_user is None or callback.message is None:
-            return
-        if is_admin(callback.from_user.id, settings):
-            await callback.message.answer(
-                "You already have permanent <b>Pro (Admin)</b> access with unlimited downloads."
-            )
-            return
-        try:
-            await send_pro_invoice(
-                bot=bot,
-                chat_id=callback.message.chat.id,
-                user_id=callback.from_user.id,
-                settings=settings,
-            )
-        except Exception:
-            logger.exception("Failed to send invoice via callback for user %s", callback.from_user.id)
-            await callback.message.answer(
-                "Could not create the Telegram Stars invoice right now. Try /upgrade in a private chat."
-            )
+        await deliver_upgrade_callback(callback, bot, settings)
 
     @router.message(Command("free", "bonus"))
     async def handle_free_command(message: Message) -> None:
@@ -937,17 +994,7 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
 
     @router.callback_query(F.data == CALLBACK_WATCH_AD)
     async def handle_watch_ad_callback(callback: CallbackQuery) -> None:
-        await callback.answer()
-        if callback.from_user is None or callback.message is None:
-            return
-        await deliver_ad_reward(
-            callback.message,
-            user_id=callback.from_user.id,
-            username=callback.from_user.username,
-            language_code=callback.from_user.language_code,
-            db=db,
-            settings=settings,
-        )
+        await deliver_watch_ad_callback(callback, db, settings)
 
     @router.callback_query(F.data.startswith(CALLBACK_CAPTION_PREFIX))
     async def handle_caption_callback(callback: CallbackQuery) -> None:
@@ -1027,8 +1074,7 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
         )
         if not admin_user and not quota.can_download:
             await message.reply(
-                f"You've reached your daily limit of <b>{settings.free_daily_limit}</b> free downloads.\n"
-                "Your quota resets automatically at 00:00 UTC, or get more downloads now:",
+                format_limit_reached_message(settings),
                 reply_markup=build_limit_reached_keyboard(
                     referral_bonus=settings.referral_bonus_downloads,
                     ad_reward=settings.ad_reward_downloads,
