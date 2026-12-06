@@ -12,6 +12,7 @@ DEFAULT_FREE_DAILY_LIMIT = 5
 DEFAULT_MAX_FILE_SIZE_MB = 49
 DEFAULT_PRO_PRICE_STARS = 100
 DEFAULT_PRO_DURATION_DAYS = 30
+DEFAULT_REFERRAL_BONUS_DOWNLOADS = 3
 DEFAULT_DATABASE_PATH = "bot_data.db"
 DEFAULT_LOG_LEVEL = "INFO"
 
@@ -25,6 +26,7 @@ class Settings:
     max_file_size_mb: int = DEFAULT_MAX_FILE_SIZE_MB
     pro_price_stars: int = DEFAULT_PRO_PRICE_STARS
     pro_duration_days: int = DEFAULT_PRO_DURATION_DAYS
+    referral_bonus_downloads: int = DEFAULT_REFERRAL_BONUS_DOWNLOADS
     database_path: str = DEFAULT_DATABASE_PATH
     log_level: str = DEFAULT_LOG_LEVEL
     admin_ids: frozenset[int] = field(default_factory=frozenset)
@@ -101,6 +103,10 @@ def load_settings(
     )
     pro_price_stars = _parse_positive_int("PRO_PRICE_STARS", DEFAULT_PRO_PRICE_STARS)
     pro_duration_days = _parse_positive_int("PRO_DURATION_DAYS", DEFAULT_PRO_DURATION_DAYS)
+    referral_bonus_downloads = _parse_positive_int(
+        "REFERRAL_BONUS_DOWNLOADS",
+        DEFAULT_REFERRAL_BONUS_DOWNLOADS,
+    )
     database_path = os.getenv("DATABASE_PATH", DEFAULT_DATABASE_PATH).strip() or DEFAULT_DATABASE_PATH
     log_level = os.getenv("LOG_LEVEL", DEFAULT_LOG_LEVEL).strip().upper() or DEFAULT_LOG_LEVEL
     admin_ids = _parse_admin_ids("ADMIN_IDS")
@@ -111,6 +117,7 @@ def load_settings(
         max_file_size_mb=max_file_size_mb,
         pro_price_stars=pro_price_stars,
         pro_duration_days=pro_duration_days,
+        referral_bonus_downloads=referral_bonus_downloads,
         database_path=database_path,
         log_level=log_level,
         admin_ids=admin_ids,

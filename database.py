@@ -1,4 +1,4 @@
-"""Async SQLite persistence layer for user quotas and Pro subscriptions."""
+"""Async SQLite persistence layer for user quotas, referrals, payments, and analytics."""
 
 from __future__ import annotations
 
@@ -9,6 +9,18 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import aiosqlite
+
+_USERS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("bonus_downloads", "INTEGER NOT NULL DEFAULT 0"),
+    ("total_downloads", "INTEGER NOT NULL DEFAULT 0"),
+    ("referred_by", "INTEGER"),
+    ("referrals_count", "INTEGER NOT NULL DEFAULT 0"),
+)
+
+_USER_SELECT_COLUMNS = (
+    "user_id, username, is_pro, pro_until, downloads_today, last_reset_date, "
+    "created_at, bonus_downloads, total_downloads, referred_by, referrals_count"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -22,16 +34,43 @@ class UserRecord:
     downloads_today: int
     last_reset_date: str
     created_at: datetime
+    bonus_downloads: int = 0
+    total_downloads: int = 0
+    referred_by: int | None = None
+    referrals_count: int = 0
 
 
 @dataclass(frozen=True, slots=True)
 class QuotaStatus:
-    """Computed daily quota status for a user."""
+    """Computed daily and bonus quota status for a user."""
 
     user: UserRecord
     free_daily_limit: int
     remaining_today: int | None
     can_download: bool
+
+
+@dataclass(frozen=True, slots=True)
+class ReferralResult:
+    """Outcome of registering/fetching a user with an optional referral code."""
+
+    user: UserRecord
+    is_new_user: bool
+    credited: bool
+    referrer_id: int | None
+    bonus_awarded: int
+
+
+@dataclass(frozen=True, slots=True)
+class AdminStats:
+    """Aggregated bot usage and revenue analytics."""
+
+    total_users: int
+    new_users_today: int
+    downloads_today: int
+    total_downloads: int
+    active_pro_users: int
+    total_stars_earned: int
 
 
 def _default_utc_now() -> datetime:
@@ -51,7 +90,7 @@ def _parse_iso_datetime(value: str | None) -> datetime | None:
 
 
 class Database:
-    """Async SQLite repository tracking daily usage and Pro subscriptions."""
+    """Async SQLite repository tracking daily usage, referrals, payments, and Pro status."""
 
     def __init__(
         self,
@@ -74,8 +113,20 @@ class Database:
     def _utc_now(self) -> datetime:
         return _ensure_utc(self._now_fn())
 
+    async def _migrate_users_table(self, conn: aiosqlite.Connection) -> None:
+        """Safely add any missing columns to an existing users table."""
+        async with conn.execute("PRAGMA table_info(users)") as cursor:
+            rows = await cursor.fetchall()
+        existing_columns = {str(row["name"]) for row in rows}
+
+        for column_name, column_def in _USERS_MIGRATIONS:
+            if column_name not in existing_columns:
+                await conn.execute(
+                    f"ALTER TABLE users ADD COLUMN {column_name} {column_def}"
+                )
+
     async def init(self) -> None:
-        """Open the SQLite connection and ensure schema exists."""
+        """Open the SQLite connection, ensure tables exist, and run safe migrations."""
         async with self._lock:
             if self._conn is not None:
                 return
@@ -95,7 +146,23 @@ class Database:
                     pro_until TEXT,
                     downloads_today INTEGER NOT NULL DEFAULT 0,
                     last_reset_date TEXT NOT NULL,
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    bonus_downloads INTEGER NOT NULL DEFAULT 0,
+                    total_downloads INTEGER NOT NULL DEFAULT 0,
+                    referred_by INTEGER,
+                    referrals_count INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            await self._migrate_users_table(conn)
+            await conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS payments (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
+                    stars_amount INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (user_id) REFERENCES users(user_id)
                 )
                 """
             )
@@ -126,11 +193,7 @@ class Database:
         now_iso = now.isoformat()
 
         async with conn.execute(
-            """
-            SELECT user_id, username, is_pro, pro_until, downloads_today, last_reset_date, created_at
-            FROM users
-            WHERE user_id = ?
-            """,
+            f"SELECT {_USER_SELECT_COLUMNS} FROM users WHERE user_id = ?",
             (user_id,),
         ) as cursor:
             row = await cursor.fetchone()
@@ -139,9 +202,11 @@ class Database:
             await conn.execute(
                 """
                 INSERT INTO users (
-                    user_id, username, is_pro, pro_until, downloads_today, last_reset_date, created_at
+                    user_id, username, is_pro, pro_until, downloads_today,
+                    last_reset_date, created_at, bonus_downloads, total_downloads,
+                    referred_by, referrals_count
                 )
-                VALUES (?, ?, 0, NULL, 0, ?, ?)
+                VALUES (?, ?, 0, NULL, 0, ?, ?, 0, 0, NULL, 0)
                 """,
                 (user_id, username, today, now_iso),
             )
@@ -154,6 +219,10 @@ class Database:
                 downloads_today=0,
                 last_reset_date=today,
                 created_at=now,
+                bonus_downloads=0,
+                total_downloads=0,
+                referred_by=None,
+                referrals_count=0,
             )
 
         stored_username: str | None = row["username"]
@@ -162,6 +231,10 @@ class Database:
         downloads_today = int(row["downloads_today"])
         last_reset_date = str(row["last_reset_date"])
         created_at = _parse_iso_datetime(row["created_at"]) or now
+        bonus_downloads = int(row["bonus_downloads"] or 0)
+        total_downloads = int(row["total_downloads"] or 0)
+        referred_by = int(row["referred_by"]) if row["referred_by"] is not None else None
+        referrals_count = int(row["referrals_count"] or 0)
 
         changed = False
 
@@ -209,6 +282,10 @@ class Database:
             downloads_today=downloads_today,
             last_reset_date=last_reset_date,
             created_at=created_at,
+            bonus_downloads=bonus_downloads,
+            total_downloads=total_downloads,
+            referred_by=referred_by,
+            referrals_count=referrals_count,
         )
 
     async def get_or_create_user(
@@ -220,13 +297,106 @@ class Database:
         async with self._lock:
             return await self._sync_user_locked(user_id=user_id, username=username)
 
+    async def register_user_with_referral(
+        self,
+        user_id: int,
+        username: str | None = None,
+        *,
+        referrer_id: int | None = None,
+        bonus_downloads: int = 3,
+    ) -> ReferralResult:
+        """Register a user and atomically credit a referral only if the user is brand new."""
+        if bonus_downloads < 0:
+            raise ValueError("bonus_downloads must be >= 0.")
+
+        async with self._lock:
+            conn = self._require_conn()
+            async with conn.execute(
+                "SELECT 1 FROM users WHERE user_id = ?",
+                (user_id,),
+            ) as cursor:
+                exists = await cursor.fetchone() is not None
+
+            if exists:
+                existing_user = await self._sync_user_locked(user_id=user_id, username=username)
+                return ReferralResult(
+                    user=existing_user,
+                    is_new_user=False,
+                    credited=False,
+                    referrer_id=None,
+                    bonus_awarded=0,
+                )
+
+            valid_referrer_id: int | None = None
+            if referrer_id is not None and referrer_id != user_id:
+                async with conn.execute(
+                    "SELECT user_id FROM users WHERE user_id = ?",
+                    (referrer_id,),
+                ) as cursor:
+                    if await cursor.fetchone() is not None:
+                        valid_referrer_id = referrer_id
+
+            now = self._utc_now()
+            today = now.strftime("%Y-%m-%d")
+            now_iso = now.isoformat()
+
+            await conn.execute(
+                """
+                INSERT INTO users (
+                    user_id, username, is_pro, pro_until, downloads_today,
+                    last_reset_date, created_at, bonus_downloads, total_downloads,
+                    referred_by, referrals_count
+                )
+                VALUES (?, ?, 0, NULL, 0, ?, ?, 0, 0, ?, 0)
+                """,
+                (user_id, username, today, now_iso, valid_referrer_id),
+            )
+
+            credited = False
+            awarded = 0
+            if valid_referrer_id is not None:
+                await conn.execute(
+                    """
+                    UPDATE users
+                    SET referrals_count = referrals_count + 1,
+                        bonus_downloads = bonus_downloads + ?
+                    WHERE user_id = ?
+                    """,
+                    (bonus_downloads, valid_referrer_id),
+                )
+                credited = True
+                awarded = bonus_downloads
+
+            await conn.commit()
+
+            new_user = UserRecord(
+                user_id=user_id,
+                username=username,
+                is_pro=False,
+                pro_until=None,
+                downloads_today=0,
+                last_reset_date=today,
+                created_at=now,
+                bonus_downloads=0,
+                total_downloads=0,
+                referred_by=valid_referrer_id,
+                referrals_count=0,
+            )
+            return ReferralResult(
+                user=new_user,
+                is_new_user=True,
+                credited=credited,
+                referrer_id=valid_referrer_id,
+                bonus_awarded=awarded,
+            )
+
     async def get_quota_status(
         self,
         user_id: int,
         free_daily_limit: int,
         username: str | None = None,
     ) -> QuotaStatus:
-        """Check whether the user can download and how many downloads remain today."""
+        """Check whether the user can download and how many daily/bonus downloads remain."""
         user = await self.get_or_create_user(user_id=user_id, username=username)
         if user.is_pro:
             return QuotaStatus(
@@ -237,30 +407,48 @@ class Database:
             )
 
         remaining = max(0, free_daily_limit - user.downloads_today)
+        can_download = remaining > 0 or user.bonus_downloads > 0
         return QuotaStatus(
             user=user,
             free_daily_limit=free_daily_limit,
             remaining_today=remaining,
-            can_download=remaining > 0,
+            can_download=can_download,
         )
 
     async def increment_downloads(
         self,
         user_id: int,
         username: str | None = None,
+        *,
+        free_daily_limit: int | None = None,
+        is_admin: bool = False,
     ) -> UserRecord:
-        """Increment today's download counter after ensuring UTC date reset."""
+        """Record a completed download, consuming bonus_downloads once free daily quota is spent."""
         async with self._lock:
             user = await self._sync_user_locked(user_id=user_id, username=username)
-            new_count = user.downloads_today + 1
+            new_downloads_today = user.downloads_today + 1
+            new_total_downloads = user.total_downloads + 1
+            new_bonus_downloads = user.bonus_downloads
+
+            if (
+                not is_admin
+                and not user.is_pro
+                and free_daily_limit is not None
+                and user.downloads_today >= free_daily_limit
+                and user.bonus_downloads > 0
+            ):
+                new_bonus_downloads = user.bonus_downloads - 1
+
             conn = self._require_conn()
             await conn.execute(
                 """
                 UPDATE users
-                SET downloads_today = ?
+                SET downloads_today = ?,
+                    total_downloads = ?,
+                    bonus_downloads = ?
                 WHERE user_id = ?
                 """,
-                (new_count, user_id),
+                (new_downloads_today, new_total_downloads, new_bonus_downloads, user_id),
             )
             await conn.commit()
             return UserRecord(
@@ -268,9 +456,13 @@ class Database:
                 username=user.username,
                 is_pro=user.is_pro,
                 pro_until=user.pro_until,
-                downloads_today=new_count,
+                downloads_today=new_downloads_today,
                 last_reset_date=user.last_reset_date,
                 created_at=user.created_at,
+                bonus_downloads=new_bonus_downloads,
+                total_downloads=new_total_downloads,
+                referred_by=user.referred_by,
+                referrals_count=user.referrals_count,
             )
 
     async def activate_pro(
@@ -311,4 +503,71 @@ class Database:
                 downloads_today=user.downloads_today,
                 last_reset_date=user.last_reset_date,
                 created_at=user.created_at,
+                bonus_downloads=user.bonus_downloads,
+                total_downloads=user.total_downloads,
+                referred_by=user.referred_by,
+                referrals_count=user.referrals_count,
+            )
+
+    async def record_payment(self, user_id: int, stars_amount: int) -> int:
+        """Log a completed Telegram Stars payment and return its row ID."""
+        if stars_amount < 0:
+            raise ValueError("stars_amount must be >= 0.")
+
+        async with self._lock:
+            conn = self._require_conn()
+            now_iso = self._utc_now().isoformat()
+            cursor = await conn.execute(
+                """
+                INSERT INTO payments (user_id, stars_amount, created_at)
+                VALUES (?, ?, ?)
+                """,
+                (user_id, stars_amount, now_iso),
+            )
+            await conn.commit()
+            return int(cursor.lastrowid or 0)
+
+    async def get_admin_stats(self) -> AdminStats:
+        """Return aggregated user, download, Pro, and Telegram Stars analytics."""
+        async with self._lock:
+            conn = self._require_conn()
+            now = self._utc_now()
+            today = now.strftime("%Y-%m-%d")
+
+            async with conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_users,
+                    COALESCE(SUM(CASE WHEN substr(created_at, 1, 10) = ? THEN 1 ELSE 0 END), 0) AS new_users_today,
+                    COALESCE(SUM(CASE WHEN last_reset_date = ? THEN downloads_today ELSE 0 END), 0) AS downloads_today,
+                    COALESCE(SUM(total_downloads), 0) AS total_downloads
+                FROM users
+                """,
+                (today, today),
+            ) as cursor:
+                user_row = await cursor.fetchone()
+
+            async with conn.execute(
+                "SELECT pro_until FROM users WHERE is_pro = 1"
+            ) as cursor:
+                pro_rows = await cursor.fetchall()
+
+            active_pro_users = 0
+            for pro_row in pro_rows:
+                pro_until = _parse_iso_datetime(pro_row["pro_until"])
+                if pro_until is None or pro_until > now:
+                    active_pro_users += 1
+
+            async with conn.execute(
+                "SELECT COALESCE(SUM(stars_amount), 0) AS total_stars FROM payments"
+            ) as cursor:
+                payment_row = await cursor.fetchone()
+
+            return AdminStats(
+                total_users=int(user_row["total_users"] if user_row else 0),
+                new_users_today=int(user_row["new_users_today"] if user_row else 0),
+                downloads_today=int(user_row["downloads_today"] if user_row else 0),
+                total_downloads=int(user_row["total_downloads"] if user_row else 0),
+                active_pro_users=active_pro_users,
+                total_stars_earned=int(payment_row["total_stars"] if payment_row else 0),
             )

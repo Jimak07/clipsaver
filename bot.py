@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from contextlib import suppress
+from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     CallbackQuery,
     FSInputFile,
@@ -22,7 +23,7 @@ from aiogram.types import (
 )
 
 from config import Settings, load_settings
-from database import Database, QuotaStatus
+from database import AdminStats, Database, QuotaStatus
 from downloader import (
     DownloadError,
     download_media,
@@ -33,12 +34,28 @@ from downloader import (
 logger = logging.getLogger(__name__)
 
 CALLBACK_UPGRADE_PRO = "upgrade_pro"
+CALLBACK_INVITE_FRIENDS = "invite_friends"
 CALLBACK_WATCH_AD = "watch_ad_soon"
 PRO_PAYLOAD_PREFIX = "pro_upgrade:"
+REFERRAL_PREFIX = "ref_"
 
 
-def build_limit_reached_keyboard() -> InlineKeyboardMarkup:
-    """Inline keyboard shown when a free user reaches their daily limit."""
+def parse_referral_payload(args: str | None) -> int | None:
+    """Parse a `/start ref_<user_id>` deep-link payload into a positive user ID."""
+    if not args:
+        return None
+    token = args.strip()
+    if not token.startswith(REFERRAL_PREFIX):
+        return None
+    raw_id = token[len(REFERRAL_PREFIX) :]
+    if not raw_id.isdigit():
+        return None
+    user_id = int(raw_id)
+    return user_id if user_id > 0 else None
+
+
+def build_limit_reached_keyboard(referral_bonus: int = 3) -> InlineKeyboardMarkup:
+    """Inline keyboard shown when a free user reaches their daily & bonus limit."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
@@ -49,11 +66,69 @@ def build_limit_reached_keyboard() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
+                    text=f"Invite Friends (+{referral_bonus} Downloads)",
+                    callback_data=CALLBACK_INVITE_FRIENDS,
+                )
+            ],
+            [
+                InlineKeyboardButton(
                     text="Watch Ad for +3 Downloads (Coming Soon)",
                     callback_data=CALLBACK_WATCH_AD,
                 )
             ],
         ]
+    )
+
+
+def build_invite_content(
+    *,
+    user_id: int,
+    bot_username: str,
+    referrals_count: int,
+    bonus_downloads: int,
+    referral_bonus: int,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Build the `/invite` response text and Telegram share button."""
+    if bot_username:
+        ref_link = f"https://t.me/{bot_username}?start={REFERRAL_PREFIX}{user_id}"
+        share_text = (
+            "Download videos from TikTok, Instagram, X, Pinterest & YouTube right inside Telegram!"
+        )
+        share_url = (
+            "https://t.me/share/url?"
+            f"url={quote(ref_link, safe='')}&text={quote(share_text, safe='')}"
+        )
+        keyboard: InlineKeyboardMarkup | None = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="Share Invite Link", url=share_url)]
+            ]
+        )
+        link_block = f"Your referral link:\n<code>{ref_link}</code>\n\n"
+    else:
+        keyboard = None
+        link_block = ""
+
+    text = (
+        "<b>Invite Friends &amp; Earn Bonus Downloads</b>\n\n"
+        f"Share your link below. For every new friend who starts the bot, you earn "
+        f"<b>+{referral_bonus} bonus downloads</b> that never expire at midnight!\n\n"
+        f"{link_block}"
+        f"Friends invited: <b>{referrals_count}</b>\n"
+        f"Available bonus downloads: <b>{bonus_downloads}</b>"
+    )
+    return text, keyboard
+
+
+def format_admin_stats(stats: AdminStats) -> str:
+    """Format aggregated analytics for the admin `/stats` command."""
+    return (
+        "<b>Bot Analytics (UTC)</b>\n\n"
+        f"Total users: <b>{stats.total_users}</b>\n"
+        f"New users today: <b>{stats.new_users_today}</b>\n"
+        f"Downloads today: <b>{stats.downloads_today}</b>\n"
+        f"Total downloads: <b>{stats.total_downloads}</b>\n"
+        f"Active Pro users: <b>{stats.active_pro_users}</b>\n"
+        f"Total Stars earned: <b>{stats.total_stars_earned} XTR</b>"
     )
 
 
@@ -74,10 +149,13 @@ def format_quota_line(quota: QuotaStatus, *, is_admin_user: bool = False) -> str
         return "Plan: <b>Pro</b> (unlimited downloads)"
 
     remaining = quota.remaining_today or 0
-    return (
-        f"Plan: <b>Free</b>\n"
-        f"Downloads remaining today: <b>{remaining}/{quota.free_daily_limit}</b> (resets at 00:00 UTC)"
-    )
+    lines = [
+        "Plan: <b>Free</b>",
+        f"Downloads remaining today: <b>{remaining}/{quota.free_daily_limit}</b> (resets at 00:00 UTC)",
+    ]
+    if quota.user.bonus_downloads > 0:
+        lines.append(f"Bonus downloads available: <b>{quota.user.bonus_downloads}</b>")
+    return "\n".join(lines)
 
 
 async def send_pro_invoice(
@@ -107,18 +185,45 @@ async def send_pro_invoice(
 
 
 def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
-    """Create the bot router with all command, payment, and URL handlers."""
+    """Create the bot router with all command, referral, analytics, payment, and URL handlers."""
     router = Router(name="main")
 
     @router.message(CommandStart())
-    async def handle_start(message: Message) -> None:
+    async def handle_start(message: Message, command: CommandObject, bot: Bot) -> None:
         if message.from_user is None:
             return
-        admin_user = is_admin(message.from_user.id, settings)
+
+        user = message.from_user
+        referrer_id = parse_referral_payload(command.args)
+        referral_result = await db.register_user_with_referral(
+            user_id=user.id,
+            username=user.username,
+            referrer_id=referrer_id,
+            bonus_downloads=settings.referral_bonus_downloads,
+        )
+
+        if referral_result.credited and referral_result.referrer_id is not None:
+            try:
+                await bot.send_message(
+                    chat_id=referral_result.referrer_id,
+                    text=(
+                        "<b>A friend joined using your referral link!</b>\n\n"
+                        f"You received <b>+{referral_result.bonus_awarded} bonus downloads</b>. "
+                        "Use /invite to check your referrals."
+                    ),
+                )
+            except Exception as exc:
+                logger.info(
+                    "Could not notify referrer %s about new referral: %s",
+                    referral_result.referrer_id,
+                    exc,
+                )
+
+        admin_user = is_admin(user.id, settings)
         quota = await db.get_quota_status(
-            user_id=message.from_user.id,
+            user_id=user.id,
             free_daily_limit=settings.free_daily_limit,
-            username=message.from_user.username,
+            username=user.username,
         )
         welcome_text = (
             "<b>Welcome to Video Downloader Bot!</b>\n\n"
@@ -129,7 +234,7 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
             "• Pinterest\n"
             f"• YouTube (short clips under {settings.max_file_size_mb} MB)\n\n"
             f"{format_quota_line(quota, is_admin_user=admin_user)}\n\n"
-            "Commands: /status · /upgrade"
+            "Commands: /status · /invite · /upgrade"
         )
         await message.answer(welcome_text)
 
@@ -143,14 +248,66 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
             free_daily_limit=settings.free_daily_limit,
             username=message.from_user.username,
         )
-        status_text = (
-            f"<b>Your Account Status</b>\n\n"
-            f"{format_quota_line(quota, is_admin_user=admin_user)}\n"
-            f"Downloads used today: <b>{quota.user.downloads_today}</b>"
-        )
+        lines = [
+            "<b>Your Account Status</b>",
+            "",
+            format_quota_line(quota, is_admin_user=admin_user),
+        ]
+        if (admin_user or quota.user.is_pro) and quota.user.bonus_downloads > 0:
+            lines.append(f"Bonus downloads available: <b>{quota.user.bonus_downloads}</b>")
+        lines.append(f"Downloads used today: <b>{quota.user.downloads_today}</b>")
+
         if not admin_user and not quota.user.is_pro:
-            status_text += "\n\nNeed unlimited downloads? Use /upgrade."
-        await message.answer(status_text)
+            lines.append("\nNeed more downloads? Use /invite for bonus downloads or /upgrade for Pro.")
+
+        await message.answer("\n".join(lines))
+
+    @router.message(Command("invite"))
+    async def handle_invite(message: Message) -> None:
+        if message.from_user is None:
+            return
+        user_record = await db.get_or_create_user(
+            user_id=message.from_user.id,
+            username=message.from_user.username,
+        )
+        text, keyboard = build_invite_content(
+            user_id=user_record.user_id,
+            bot_username=bot_username,
+            referrals_count=user_record.referrals_count,
+            bonus_downloads=user_record.bonus_downloads,
+            referral_bonus=settings.referral_bonus_downloads,
+        )
+        await message.answer(text, reply_markup=keyboard, disable_web_page_preview=True)
+
+    @router.callback_query(F.data == CALLBACK_INVITE_FRIENDS)
+    async def handle_invite_callback(callback: CallbackQuery) -> None:
+        await callback.answer()
+        if callback.from_user is None or callback.message is None:
+            return
+        user_record = await db.get_or_create_user(
+            user_id=callback.from_user.id,
+            username=callback.from_user.username,
+        )
+        text, keyboard = build_invite_content(
+            user_id=user_record.user_id,
+            bot_username=bot_username,
+            referrals_count=user_record.referrals_count,
+            bonus_downloads=user_record.bonus_downloads,
+            referral_bonus=settings.referral_bonus_downloads,
+        )
+        await callback.message.answer(text, reply_markup=keyboard, disable_web_page_preview=True)
+
+    @router.message(Command("stats"))
+    async def handle_stats(message: Message) -> None:
+        if message.from_user is None:
+            return
+        if not is_admin(message.from_user.id, settings):
+            if message.chat.type == ChatType.PRIVATE:
+                await message.answer("You are not authorized to view bot analytics.")
+            return
+
+        stats = await db.get_admin_stats()
+        await message.answer(format_admin_stats(stats))
 
     @router.message(Command("upgrade"))
     async def handle_upgrade(message: Message, bot: Bot) -> None:
@@ -229,6 +386,10 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
             duration_days=settings.pro_duration_days,
             username=message.from_user.username,
         )
+        await db.record_payment(
+            user_id=message.from_user.id,
+            stars_amount=int(payment.total_amount),
+        )
         until_str = (
             updated_user.pro_until.strftime("%Y-%m-%d %H:%M UTC")
             if updated_user.pro_until is not None
@@ -271,8 +432,8 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
         if not admin_user and not quota.can_download:
             await message.reply(
                 f"You've reached your daily limit of <b>{settings.free_daily_limit}</b> free downloads.\n"
-                "Your quota resets automatically at 00:00 UTC, or upgrade now for unlimited downloads:",
-                reply_markup=build_limit_reached_keyboard(),
+                "Your quota resets automatically at 00:00 UTC, or get more downloads now:",
+                reply_markup=build_limit_reached_keyboard(settings.referral_bonus_downloads),
             )
             return
 
@@ -302,7 +463,12 @@ def build_router(db: Database, settings: Settings, bot_username: str) -> Router:
                 else:
                     await message.reply_document(document=upload_file, caption=caption)
 
-            await db.increment_downloads(user_id=user.id, username=user.username)
+            await db.increment_downloads(
+                user_id=user.id,
+                username=user.username,
+                free_daily_limit=settings.free_daily_limit,
+                is_admin=admin_user,
+            )
         except DownloadError as exc:
             await message.reply(f"❌ {exc}")
         except TelegramBadRequest as exc:
